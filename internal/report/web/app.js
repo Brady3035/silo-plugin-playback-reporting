@@ -273,8 +273,21 @@
     });
   }
 
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
   async function load() {
-    const first = await fetchJSON("data?chunk=0");
+    let first = await fetchJSON("data?chunk=0");
+    // On a fresh plugin start, Silo's playback history may still be reading
+    // in the background. Keep waiting until the first full read finishes (or
+    // reports an error) instead of rendering an empty page that needs a reload.
+    while (first.status && first.status.configured && !first.status.ready && !first.status.last_error) {
+      const msg = "Reading Silo's playback history…";
+      statusEl.textContent = msg;
+      const loadingMsg = $("loading") && $("loading").querySelector("p");
+      if (loadingMsg) loadingMsg.textContent = msg;
+      await sleep(500);
+      first = await fetchJSON("data?chunk=0");
+    }
     const rest = [];
     for (let i = 1; i < first.chunks; i++) rest.push(i);
     const chunks = [first];

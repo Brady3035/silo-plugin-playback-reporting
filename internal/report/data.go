@@ -236,9 +236,12 @@ func (s *snapshots) current(store *Store, status Status, feat features, clients 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.expireLocked(now)
-	if l := s.latest; l != nil && l.generation == generation && l.clientsKey == clientsKey &&
-		now.Sub(l.created) < time.Minute {
-		return l, nil
+	cacheable := status.Ready && status.LastError == ""
+	if cacheable {
+		if l := s.latest; l != nil && l.generation == generation && l.clientsKey == clientsKey &&
+			now.Sub(l.created) < time.Minute {
+			return l, nil
+		}
 	}
 	id := fmt.Sprintf("%d-%d", generation, now.UnixNano())
 	plays, feat.Hidden = opts.apply(plays)
@@ -254,7 +257,9 @@ func (s *snapshots) current(store *Store, status Status, feat features, clients 
 		s.byID = map[string]*snapshot{}
 	}
 	s.byID[id] = snap
-	s.latest = snap
+	if cacheable {
+		s.latest = snap
+	}
 	for len(s.byID) > keptSnapshots {
 		var oldest *snapshot
 		for _, v := range s.byID {

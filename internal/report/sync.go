@@ -45,16 +45,40 @@ type Syncer struct {
 	logger *slog.Logger
 	now    func() time.Time
 
-	mu       sync.Mutex
-	status   Status
-	lastFull time.Time
-	kick     chan struct{}
+	mu        sync.Mutex
+	status    Status
+	lastFull  time.Time
+	kick      chan struct{}
+	firstDone chan struct{}
 }
 
 // NewSyncer returns a syncer; Run starts it.
 func NewSyncer(reader HistoryReader, store *Store, logger *slog.Logger) *Syncer {
 	return &Syncer{reader: reader, store: store, logger: logger, now: time.Now,
-		kick: make(chan struct{}, 1), status: Status{Configured: reader != nil}}
+		kick: make(chan struct{}, 1), firstDone: make(chan struct{}), status: Status{Configured: reader != nil}}
+}
+
+// WaitReady waits up to maxWait for the first full sync to finish (or report
+// an error), so a page opened right after startup does not render empty.
+func (s *Syncer) WaitReady(ctx context.Context, maxWait time.Duration) {
+	if s == nil || maxWait <= 0 {
+		return
+	}
+	s.mu.Lock()
+	if !s.status.Configured || s.status.Ready || s.status.LastError != "" || s.firstDone == nil {
+		s.mu.Unlock()
+		return
+	}
+	ch := s.firstDone
+	s.mu.Unlock()
+
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+	select {
+	case <-ch:
+	case <-ctx.Done():
+	case <-timer.C:
+	}
 }
 
 // Status reports the last sync.
@@ -115,6 +139,10 @@ func (s *Syncer) syncOnce(ctx context.Context) error {
 	s.status.Syncing = false
 	if err != nil {
 		s.status.LastError = silo.Explain(err)
+		if s.firstDone != nil {
+			close(s.firstDone)
+			s.firstDone = nil
+		}
 		if ctx.Err() == nil {
 			s.logger.Warn("playback history sync failed", "full", full, "error", err)
 		}
@@ -124,6 +152,10 @@ func (s *Syncer) syncOnce(ctx context.Context) error {
 		s.store.Replace(plays)
 		s.lastFull = s.now()
 		s.status.Ready = true
+		if s.firstDone != nil {
+			close(s.firstDone)
+			s.firstDone = nil
+		}
 	} else {
 		s.store.Upsert(plays)
 	}

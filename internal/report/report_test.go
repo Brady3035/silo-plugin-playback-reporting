@@ -629,3 +629,108 @@ func TestEncodeChunksSplitsWhenCompressedChunksAreTooBig(t *testing.T) {
 		t.Fatalf("%d chunks with %d plays", len(split), total)
 	}
 }
+
+type blockingHistory struct {
+	unblock chan struct{}
+	entries []silo.HistoryEntry
+	err     error
+}
+
+func (b *blockingHistory) HistoryPage(ctx context.Context, _ time.Time, _ string) ([]silo.HistoryEntry, string, error) {
+	select {
+	case <-b.unblock:
+	case <-ctx.Done():
+		return nil, "", ctx.Err()
+	}
+	if b.err != nil {
+		return nil, "", b.err
+	}
+	return b.entries, "", nil
+}
+
+func TestHandlerWaitsForInitialSyncAndDoesNotCacheUnreadySnapshot(t *testing.T) {
+	defer func(old time.Duration) { waitReadyTimeout = old }(waitReadyTimeout)
+	waitReadyTimeout = 40 * time.Millisecond
+
+	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	hist := &blockingHistory{
+		unblock: make(chan struct{}),
+		entries: []silo.HistoryEntry{entry("a", base, 60, ptr(60.0))},
+	}
+	store := NewStore()
+	syncer := NewSyncer(hist, store, quiet)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go syncer.Run(ctx)
+
+	h := &Handler{Store: store, now: func() time.Time { return base }}
+	h.Configure(syncer, nil, "")
+
+	// While the initial sync is still running, /data waits up to waitReadyTimeout
+	// and then answers with ready=false so the page can keep polling.
+	resp, _ := h.Handle(t.Context(), request("/data", "admin", map[string]any{"chunk": "0"}))
+	var first chunk
+	if err := json.Unmarshal(gunzip(t, resp.GetBody()), &first); err != nil {
+		t.Fatal(err)
+	}
+	if first.Status.Ready || !first.Status.Configured || len(first.Plays) != 0 {
+		t.Fatalf("while syncing: status=%+v plays=%d", first.Status, len(first.Plays))
+	}
+
+	// Once the initial sync finishes during the next /data wait, /data wakes up
+	// immediately and serves the completed data without returning a stale cached
+	// unready snapshot.
+	waitReadyTimeout = 2 * time.Second
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		close(hist.unblock)
+	}()
+	resp, _ = h.Handle(t.Context(), request("/data", "admin", map[string]any{"chunk": "0"}))
+	var ready chunk
+	if err := json.Unmarshal(gunzip(t, resp.GetBody()), &ready); err != nil {
+		t.Fatal(err)
+	}
+	if !ready.Status.Ready || len(ready.Plays) != 1 {
+		t.Fatalf("after sync finished: status=%+v plays=%d", ready.Status, len(ready.Plays))
+	}
+}
+
+func TestHandlerWakesOnInitialSyncErrorWithoutStaleCache(t *testing.T) {
+	defer func(old time.Duration) { waitReadyTimeout = old }(waitReadyTimeout)
+	waitReadyTimeout = 20 * time.Millisecond
+
+	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	hist := &blockingHistory{
+		unblock: make(chan struct{}),
+		err:     &silo.StatusError{Status: 401},
+	}
+	store := NewStore()
+	syncer := NewSyncer(hist, store, quiet)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go syncer.Run(ctx)
+
+	h := &Handler{Store: store, now: func() time.Time { return base }}
+	h.Configure(syncer, nil, "")
+
+	// First request returns unready while sync is blocked.
+	resp, _ := h.Handle(t.Context(), request("/data", "admin", map[string]any{"chunk": "0"}))
+	var pending chunk
+	_ = json.Unmarshal(gunzip(t, resp.GetBody()), &pending)
+	if pending.Status.Ready || pending.Status.LastError != "" {
+		t.Fatalf("expected pending status, got %+v", pending.Status)
+	}
+
+	// Sync fails; next request wakes up and reports LastError (not cached empty status).
+	waitReadyTimeout = 2 * time.Second
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		close(hist.unblock)
+	}()
+	resp, _ = h.Handle(t.Context(), request("/data", "admin", map[string]any{"chunk": "0"}))
+	var failed chunk
+	_ = json.Unmarshal(gunzip(t, resp.GetBody()), &failed)
+	if failed.Status.Ready || !strings.Contains(failed.Status.LastError, "API key") {
+		t.Fatalf("expected error status, got %+v", failed.Status)
+	}
+}

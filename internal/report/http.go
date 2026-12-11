@@ -24,6 +24,11 @@ var pageTemplate = template.Must(template.ParseFS(webFiles, "web/index.html"))
 // assetVersion busts browser caches when the plugin is updated.
 var assetVersion = strconv.FormatInt(time.Now().Unix(), 36)
 
+// waitReadyTimeout is how long GET /data waits for the initial history sync
+// before returning a not-yet-ready response for the page to poll again. Kept
+// well under Silo's 10-second plugin route timeout so encoding still fits.
+var waitReadyTimeout = 4 * time.Second
+
 // Handler serves the Playback Reporting page and its data (http_routes.v1).
 type Handler struct {
 	pluginv1.UnimplementedHttpRoutesServer
@@ -163,7 +168,7 @@ func (h *Handler) Handle(ctx context.Context, req *pluginv1.HandleHTTPRequest) (
 	case p == "/" || p == "":
 		return h.page(ctx, req), nil
 	case p == "/data":
-		return h.data(req), nil
+		return h.data(ctx, req), nil
 	case p == "/check":
 		return h.check(ctx), nil
 	case strings.HasPrefix(p, "/assets/"):
@@ -206,20 +211,23 @@ func (h *Handler) page(ctx context.Context, req *pluginv1.HandleHTTPRequest) *pl
 	}}
 }
 
-func (h *Handler) data(req *pluginv1.HandleHTTPRequest) *pluginv1.HandleHTTPResponse {
+func (h *Handler) data(ctx context.Context, req *pluginv1.HandleHTTPRequest) *pluginv1.HandleHTTPResponse {
 	syncer, tracker, problem := h.parts()
 	if problem != "" {
 		return jsonResponse(http.StatusServiceUnavailable, []byte(`{"error":`+strconv.Quote(problem)+`}`))
 	}
-	now := h.clock()
 	q := req.GetQuery().AsMap()
 	index, _ := strconv.Atoi(stringOf(q["chunk"]))
 	var snap *snapshot
 	if id := stringOf(q["snapshot"]); id != "" {
-		if snap = h.snaps.get(id, now); snap == nil {
+		if snap = h.snaps.get(id, h.clock()); snap == nil {
 			return jsonResponse(http.StatusGone, []byte(`{"error":"This data snapshot expired. Reload the page."}`))
 		}
 	} else {
+		if syncer != nil {
+			syncer.WaitReady(ctx, waitReadyTimeout)
+		}
+		now := h.clock()
 		status := Status{}
 		if syncer != nil {
 			status = syncer.Status()
