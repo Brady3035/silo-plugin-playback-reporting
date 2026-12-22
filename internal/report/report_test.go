@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
@@ -20,6 +21,12 @@ import (
 )
 
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
+
+// Tests don't wait between history pages or on default 429 backoff.
+func init() {
+	syncPageEvery = time.Millisecond
+	syncRetryAfter = time.Millisecond
+}
 
 func ptr[T any](v T) *T { return &v }
 
@@ -70,10 +77,17 @@ type fakeHistory struct {
 	entries []silo.HistoryEntry
 	calls   []time.Time
 	err     error
+	// limited, when > 0, answers requests at cursor limitAt with 429 that many times.
+	limitAt string
+	limited int
 }
 
 func (f *fakeHistory) HistoryPage(_ context.Context, endedAfter time.Time, cursor string) ([]silo.HistoryEntry, string, error) {
 	f.calls = append(f.calls, endedAfter)
+	if f.limited > 0 && cursor == f.limitAt {
+		f.limited--
+		return nil, "", &silo.StatusError{Status: http.StatusTooManyRequests, RetryAfter: time.Millisecond}
+	}
 	if f.err != nil {
 		return nil, "", f.err
 	}
@@ -732,5 +746,32 @@ func TestHandlerWakesOnInitialSyncErrorWithoutStaleCache(t *testing.T) {
 	_ = json.Unmarshal(gunzip(t, resp.GetBody()), &failed)
 	if failed.Status.Ready || !strings.Contains(failed.Status.LastError, "API key") {
 		t.Fatalf("expected error status, got %+v", failed.Status)
+	}
+}
+
+func TestSyncerWaitsOutRateLimits(t *testing.T) {
+	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	f := &fakeHistory{limitAt: "2", limited: 3}
+	for i := range 5 {
+		f.entries = append([]silo.HistoryEntry{entry(fmt.Sprint(i), base.Add(time.Duration(i)*time.Hour), 60, ptr(60.0))}, f.entries...)
+	}
+	store := NewStore()
+	s := NewSyncer(f, store, quiet)
+
+	if err := s.syncOnce(t.Context()); err != nil {
+		t.Fatalf("syncOnce failed on transient 429s: %v", err)
+	}
+	// 3 pages + 3 rate-limited retries on page 2.
+	if store.Len() != 5 || !s.Status().Ready || s.Status().LastError != "" || len(f.calls) != 6 {
+		t.Fatalf("after 429 recovery: plays=%d status=%+v calls=%d", store.Len(), s.Status(), len(f.calls))
+	}
+
+	// Persistent 429s eventually fail instead of looping forever.
+	f.calls = nil
+	f.limitAt = ""
+	f.limited = syncMaxRateLimited + 1
+	s.lastFull = time.Time{}
+	if err := s.syncOnce(t.Context()); err == nil || len(f.calls) != syncMaxRateLimited+1 || !strings.Contains(s.Status().LastError, "429") {
+		t.Fatalf("persistent 429: err=%v calls=%d status=%+v", err, len(f.calls), s.Status())
 	}
 }

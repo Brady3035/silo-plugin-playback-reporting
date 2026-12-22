@@ -2,7 +2,9 @@ package report
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"net/http"
 	"sync"
 	"time"
 
@@ -22,6 +24,19 @@ const (
 	// 200 plays a page is 10 million plays.
 	maxPages = 50000
 )
+
+// History paging stays well below Silo's default per-key limit (20 requests a
+// second, burst 20), which the sync shares with live-session polling, format
+// backfill and startup checks. Page 1 runs immediately; later pages wait
+// syncPageEvery. A 429 waits for Silo's Retry-After (syncRetryAfter when it
+// sends none, capped at a minute) and retries the same page up to
+// syncMaxRateLimited times before failing the sync. Vars for tests.
+var (
+	syncPageEvery  = 100 * time.Millisecond
+	syncRetryAfter = 2 * time.Second
+)
+
+const syncMaxRateLimited = 10
 
 // HistoryReader is the part of silo.Client the syncer uses.
 type HistoryReader interface {
@@ -167,8 +182,31 @@ func (s *Syncer) syncOnce(ctx context.Context) error {
 func (s *Syncer) read(ctx context.Context, since time.Time) ([]Play, error) {
 	var plays []Play
 	cursor := ""
-	for range maxPages {
-		entries, next, err := s.reader.HistoryPage(ctx, since, cursor)
+	for page := range maxPages {
+		if page > 0 {
+			if err := sleepCtx(ctx, syncPageEvery); err != nil {
+				return nil, err
+			}
+		}
+		var (
+			entries []silo.HistoryEntry
+			next    string
+			err     error
+		)
+		for limited := 0; ; limited++ {
+			entries, next, err = s.reader.HistoryPage(ctx, since, cursor)
+			var status *silo.StatusError
+			if !errors.As(err, &status) || status.Status != http.StatusTooManyRequests || limited >= syncMaxRateLimited {
+				break
+			}
+			wait := status.RetryAfter
+			if wait <= 0 {
+				wait = syncRetryAfter
+			}
+			if err := sleepCtx(ctx, min(wait, time.Minute)); err != nil {
+				return nil, err
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -181,4 +219,18 @@ func (s *Syncer) read(ctx context.Context, since time.Time) ([]Play, error) {
 		cursor = next
 	}
 	return plays, nil
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
