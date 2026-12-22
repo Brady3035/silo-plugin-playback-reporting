@@ -89,14 +89,15 @@ func formatOf(v silo.FileVersion) FileFormat {
 	return f
 }
 
-// missingItems lists the items with a played file of unknown format.
+// missingItems lists the items with a played file of unknown format,
+// skipping items already known to be absent from Silo's catalog.
 func (t *Tracker) missingItems(plays []Play) []string {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	seen := map[string]bool{}
 	var items []string
 	for _, p := range plays {
-		if p.ItemID == "" || p.FileID == "" || seen[p.ItemID] {
+		if p.ItemID == "" || p.FileID == "" || seen[p.ItemID] || t.notFound[p.ItemID] {
 			continue
 		}
 		if _, ok := t.files[p.FileID]; !ok {
@@ -106,6 +107,25 @@ func (t *Tracker) missingItems(plays []Play) []string {
 	}
 	sort.Strings(items)
 	return items
+}
+
+// HasMissingFormats reports whether plays include any file whose format is
+// unknown and whose item has not already been confirmed missing from Silo.
+func (t *Tracker) HasMissingFormats(plays []Play) bool {
+	if t == nil {
+		return false
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	for _, p := range plays {
+		if p.ItemID == "" || p.FileID == "" || t.notFound[p.ItemID] {
+			continue
+		}
+		if _, ok := t.files[p.FileID]; !ok {
+			return true
+		}
+	}
+	return false
 }
 
 // Backfill reports the running or last backfill.
@@ -120,7 +140,10 @@ func (t *Tracker) Backfill() BackfillStatus {
 
 // StartBackfill starts a backfill over plays unless one is running, and
 // returns its status.
-func (t *Tracker) StartBackfill(src FormatSource, plays []Play) BackfillStatus {
+func (t *Tracker) StartBackfill(ctx context.Context, src FormatSource, plays []Play) BackfillStatus {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	t.mu.Lock()
 	if t.backfill.Running {
 		defer t.mu.Unlock()
@@ -133,7 +156,7 @@ func (t *Tracker) StartBackfill(src FormatSource, plays []Play) BackfillStatus {
 	t.backfill.Items = len(items)
 	status := t.backfill
 	t.mu.Unlock()
-	go t.runBackfill(context.Background(), src, items)
+	go t.runBackfill(ctx, src, items)
 	return status
 }
 
@@ -171,7 +194,12 @@ func (t *Tracker) runBackfill(ctx context.Context, src FormatSource, items []str
 		var versions []silo.FileVersion
 		var status *silo.StatusError
 		for limited := 0; ; limited++ {
-			<-pace.C
+			select {
+			case <-ctx.Done():
+				finish("stopped")
+				return
+			case <-pace.C:
+			}
 			versions, err = src.ItemVersions(ctx, profile, item)
 			if !errors.As(err, &status) || status.Status != http.StatusTooManyRequests || limited >= maxRateLimited {
 				break
@@ -180,11 +208,16 @@ func (t *Tracker) runBackfill(ctx context.Context, src FormatSource, items []str
 			if wait <= 0 {
 				wait = backfillRetryAfter
 			}
-			time.Sleep(min(wait, time.Minute))
+			if err := sleepCtx(ctx, min(wait, time.Minute)); err != nil {
+				finish("stopped")
+				return
+			}
 		}
+		notFound := false
 		switch {
 		case errors.As(err, &status) && status.Status == http.StatusNotFound:
-			// The item has left the catalog; its plays keep no format.
+			// The item has left the catalog; remember so future backfills skip it.
+			notFound = true
 			err = nil
 		case errors.As(err, &status) && (status.Status == http.StatusUnauthorized || status.Status == http.StatusForbidden ||
 			status.Status == http.StatusBadRequest):
@@ -198,6 +231,16 @@ func (t *Tracker) runBackfill(ctx context.Context, src FormatSource, items []str
 			failures++
 		} else {
 			failures = 0
+			if notFound && len(t.notFound) < maxNotFoundItems {
+				if t.notFound == nil {
+					t.notFound = map[string]bool{}
+				}
+				if !t.notFound[item] {
+					t.notFound[item] = true
+					t.filesDirty = true
+					t.changes++
+				}
+			}
 			for _, v := range versions {
 				f := formatOf(v)
 				if _, known := t.files[v.FileID]; v.FileID == "" || known || f == (FileFormat{}) {

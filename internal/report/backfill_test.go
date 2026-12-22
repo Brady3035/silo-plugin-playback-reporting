@@ -85,7 +85,7 @@ func TestBackfillFillsUnknownFilesOnly(t *testing.T) {
 			Default  bool   `json:"default"`
 		}{Codec: "truehd", Channels: 8, Default: true})
 
-	tr.StartBackfill(src, plays)
+	tr.StartBackfill(t.Context(), src, plays)
 	s := waitBackfill(t, tr)
 	if s.Error != "" || s.Items != 2 || s.Done != 2 || s.Filled != 1 || !s.Finished {
 		t.Fatalf("status %+v", s)
@@ -99,17 +99,26 @@ func TestBackfillFillsUnknownFilesOnly(t *testing.T) {
 	if got, _ := tr.Format("1"); got.Resolution != "live" {
 		t.Fatalf("backfill overwrote a live format: %+v", got)
 	}
+	// The 404 item ("gone") is remembered, so no missing formats remain.
+	if tr.HasMissingFormats(plays) {
+		t.Fatal("HasMissingFormats still true after 404 item was checked")
+	}
 	if restored := NewTracker(nil, tr.state, quiet); !restored.load(t.Context()) {
 		t.Fatal("load failed")
-	} else if _, ok := restored.Format("2"); !ok {
-		t.Fatal("backfilled format was not saved")
+	} else {
+		if _, ok := restored.Format("2"); !ok {
+			t.Fatal("backfilled format was not saved")
+		}
+		if restored.HasMissingFormats(plays) {
+			t.Fatal("restored tracker did not remember 404 item")
+		}
 	}
 }
 
 func TestBackfillStopsWhenSiloRefuses(t *testing.T) {
 	tr := NewTracker(nil, memState{}, quiet)
 	src := &fakeCatalog{profiles: []silo.Profile{{ID: "p1"}}, err: &silo.StatusError{Status: http.StatusForbidden}}
-	tr.StartBackfill(src, []Play{{ItemID: "a", FileID: "1"}, {ItemID: "b", FileID: "2"}})
+	tr.StartBackfill(t.Context(), src, []Play{{ItemID: "a", FileID: "1"}, {ItemID: "b", FileID: "2"}})
 	if s := waitBackfill(t, tr); s.Error == "" || len(src.asked) != 1 {
 		t.Fatalf("status %+v after %v", s, src.asked)
 	}
@@ -120,7 +129,7 @@ func TestBackfillWaitsOutRateLimits(t *testing.T) {
 	src := &fakeCatalog{profiles: []silo.Profile{{ID: "p1"}}, limited: 3, versions: map[string][]silo.FileVersion{
 		"a": {{FileID: "1", Resolution: "1080p"}},
 	}}
-	tr.StartBackfill(src, []Play{{ItemID: "a", FileID: "1"}})
+	tr.StartBackfill(t.Context(), src, []Play{{ItemID: "a", FileID: "1"}})
 	s := waitBackfill(t, tr)
 	if s.Error != "" || s.Filled != 1 || s.Missing != 0 || len(src.asked) != 4 {
 		t.Fatalf("status %+v after %d requests", s, len(src.asked))

@@ -189,6 +189,14 @@ func (s *Store) Snapshot() ([]Play, uint64) {
 	return out, generation
 }
 
+// Generation advances on every change to the store, so callers can check
+// whether a cached snapshot is still current without copying or sorting.
+func (s *Store) Generation() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.generation
+}
+
 // Len is the number of plays held.
 func (s *Store) Len() int {
 	s.mu.RLock()

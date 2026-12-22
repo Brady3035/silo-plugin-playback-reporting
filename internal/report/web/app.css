@@ -283,6 +283,11 @@ input.search:focus-visible { outline: 2px solid var(--accent); outline-offset: 0
   border-radius: 50%; cursor: pointer; }
 .chip button:hover { color: var(--text); background: color-mix(in srgb, var(--accent) 18%, transparent); }
 .chips button.link { margin: 0; padding: 2px 4px; }
+th .th-sort { font: inherit; color: inherit; background: none; border: 0; padding: 2px 4px; margin: -2px -4px;
+  border-radius: 6px; cursor: pointer; display: inline-flex; align-items: center; gap: 3px; }
+th .th-sort:hover { color: var(--text); background: var(--accent-soft); }
+th .th-sort.on { color: var(--text); }
+th .sort-dir { font-size: 9px; color: var(--accent); }
 th .th-filter { border: 0; background: none; color: var(--muted); opacity: .55; width: 22px; height: 22px; margin-left: 2px;
   border-radius: 6px; cursor: pointer; vertical-align: middle; display: inline-grid; place-items: center; }
 th:hover .th-filter, th .th-filter:focus-visible, th .th-filter[aria-expanded="true"] { opacity: 1; }
@@ -360,7 +365,7 @@ button.conn[data-state="checking"] .conn-dot { animation: pulse 1.2s ease-in-out
 .origin-text { flex: 1 1 auto; min-width: 0; }
 .origin-from { font-weight: 600; }
 .origin button.link { margin: 0; }
-.origin button.icon { width: 26px; height: 26px; font-size: 16px; }
+.origin button.icon { width: 26px; height: 26px; font-size: 16px; margin-left: auto; }
 .origin button.icon:not(:disabled):hover { background: color-mix(in srgb, var(--accent) 18%, transparent); }
 
 /* Comparison with the previous period on the Activity tiles. */
@@ -368,4 +373,3 @@ button.conn[data-state="checking"] .conn-dot { animation: pulse 1.2s ease-in-out
 .tile .delta .arrow { font-weight: 700; }
 .tile .delta.up .arrow { color: var(--text); }
 .tile .delta.down .arrow { color: var(--text); }
-.origin button.icon { margin-left: auto; }

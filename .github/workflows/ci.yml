@@ -6,7 +6,7 @@ on:
   pull_request:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   check:
@@ -18,24 +18,12 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Resolve modules
-        run: go mod tidy
+      - name: Verify go.mod and go.sum are tidy
+        run: |
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
 
       - run: make check
 
       - name: Build every release platform
         run: make dist VERSION=0.0.0-ci
-
-      # Keeps go.sum in the repository so builds are pinned. Only on main,
-      # and only when tidy changed something.
-      - name: Commit go.mod and go.sum
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: |
-          if git diff --quiet -- go.mod go.sum && git ls-files --error-unmatch go.sum >/dev/null 2>&1; then
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add go.mod go.sum
-          git commit -m "chore: update go.sum"
-          git push origin HEAD:main

@@ -240,7 +240,11 @@ func (c *Client) getAs(ctx context.Context, profileID, path string, query url.Va
 	if c.key == "" {
 		return errors.New("no API key is configured")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path+"?"+query.Encode(), nil)
+	u := c.base + path
+	if encoded := query.Encode(); encoded != "" {
+		u += "?" + encoded
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return err
 	}
@@ -272,8 +276,14 @@ func (c *Client) getAs(ctx context.Context, profileID, path string, query url.Va
 			detail = problem.Title
 		}
 		e := &StatusError{Status: resp.StatusCode, Detail: detail}
-		if secs, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); err == nil && secs > 0 {
-			e.RetryAfter = time.Duration(secs) * time.Second
+		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+			if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
+				e.RetryAfter = time.Duration(secs) * time.Second
+			} else if when, err := http.ParseTime(ra); err == nil {
+				if wait := time.Until(when); wait > 0 {
+					e.RetryAfter = wait
+				}
+			}
 		}
 		return e
 	}

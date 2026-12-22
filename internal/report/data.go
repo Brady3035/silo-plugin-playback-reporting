@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -38,6 +39,24 @@ const (
 	flagEstimated
 )
 
+// playRow is one compact row in a /data chunk, matching rowColumns in order.
+// Using a fixed array with custom JSON marshaling avoids millions of []any
+// slice and interface boxing allocations on large histories.
+type playRow [17]int64
+
+func (r playRow) MarshalJSON() ([]byte, error) {
+	b := make([]byte, 0, 96)
+	b = append(b, '[')
+	for i, v := range r {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		b = strconv.AppendInt(b, v, 10)
+	}
+	b = append(b, ']')
+	return b, nil
+}
+
 // chunk is one /data response.
 type chunk struct {
 	Snapshot    string    `json:"snapshot"`
@@ -48,18 +67,18 @@ type chunk struct {
 	Features    features  `json:"features"`
 	Columns     []string  `json:"columns"`
 	Dict        dict      `json:"dict"`
-	Plays       [][]any   `json:"plays"`
+	Plays       []playRow `json:"plays"`
 }
 
 type features struct {
-	Clients      bool   `json:"clients"`
-	ClientsError string `json:"clients_error,omitempty"`
+	Clients         bool   `json:"clients"`
+	ClientsError    string `json:"clients_error,omitempty"`
+	BackfillRunning bool   `json:"backfill_running,omitempty"`
+	MissingFormats  bool   `json:"missing_formats,omitempty"`
 	// Report settings, so the page can say what it leaves out.
-	MinSeconds  int               `json:"min_seconds"`
-	IgnoreRules int               `json:"ignore_rules"`
-	Hidden      int               `json:"hidden"`
-	Colors      map[string]string `json:"colors"`
-	Palette     []string          `json:"palette"`
+	MinSeconds  int `json:"min_seconds"`
+	IgnoreRules int `json:"ignore_rules"`
+	Hidden      int `json:"hidden"`
 }
 
 // dict holds each chunk's repeated strings once; rows refer to them by index.
@@ -114,7 +133,7 @@ func encodeChunksOf(playsPerChunk int, id string, plays []Play, status Status, f
 	for i := range n {
 		part := plays[min(i*playsPerChunk, len(plays)):min((i+1)*playsPerChunk, len(plays))]
 		c := chunk{Snapshot: id, Index: i, Count: n, GeneratedAt: now, Status: status, Features: feat,
-			Columns: rowColumns, Plays: make([][]any, 0, len(part))}
+			Columns: rowColumns, Plays: make([]playRow, 0, len(part))}
 		users := map[string]int{}
 		titles := map[[2]string]int{}
 		profiles := &interner{map[string]int{}}
@@ -173,11 +192,11 @@ func encodeChunksOf(playsPerChunk int, id string, plays []Play, status Status, f
 				}
 				format = i
 			}
-			c.Plays = append(c.Plays, []any{
-				p.Ended.Unix(), p.Started.Unix(), u, profiles.add(&c.Dict.Profiles, p.Profile), t,
-				series.add(&c.Dict.Series, p.Series), p.Season, p.Episode,
-				types.add(&c.Dict.Types, p.Type), methods.add(&c.Dict.Methods, p.Method),
-				int64(math.Round(p.Watched)), int64(math.Round(p.Duration)), flags, client, location, liveMethod, format,
+			c.Plays = append(c.Plays, playRow{
+				p.Ended.Unix(), p.Started.Unix(), int64(u), int64(profiles.add(&c.Dict.Profiles, p.Profile)), int64(t),
+				int64(series.add(&c.Dict.Series, p.Series)), int64(p.Season), int64(p.Episode),
+				int64(types.add(&c.Dict.Types, p.Type)), int64(methods.add(&c.Dict.Methods, p.Method)),
+				int64(math.Round(p.Watched)), int64(math.Round(p.Duration)), int64(flags), int64(client), int64(location), int64(liveMethod), int64(format),
 			})
 		}
 		normalize(&c.Dict)
@@ -231,28 +250,36 @@ type snapshot struct {
 // current returns a snapshot of the store, reusing the latest one while the
 // store and the client tracking it was built from are unchanged.
 func (s *snapshots) current(store *Store, status Status, feat features, clients *Tracker, opts *Options, now time.Time) (*snapshot, error) {
-	plays, generation := store.Snapshot()
-	clientsKey := fmt.Sprintf("%t/%d/%s", feat.Clients, clients.version(), opts.key())
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.expireLocked(now)
+	generation := store.Generation()
+	clientsKey := fmt.Sprintf("%t/%d/%t/%s/%s", feat.Clients, clients.version(), feat.BackfillRunning, feat.ClientsError, opts.key())
 	cacheable := status.Ready && status.LastError == ""
+	s.mu.Lock()
+	s.expireLocked(now)
 	if cacheable {
 		if l := s.latest; l != nil && l.generation == generation && l.clientsKey == clientsKey &&
 			now.Sub(l.created) < time.Minute {
+			s.mu.Unlock()
 			return l, nil
 		}
 	}
+	s.mu.Unlock()
+
+	plays, generation := store.Snapshot()
 	id := fmt.Sprintf("%d-%d", generation, now.UnixNano())
 	plays, feat.Hidden = opts.apply(plays)
 	if opts != nil {
 		feat.MinSeconds, feat.IgnoreRules = opts.MinSeconds, len(opts.Ignore)
+	}
+	if clients != nil {
+		feat.MissingFormats = clients.HasMissingFormats(plays)
 	}
 	chunks, err := encodeChunks(id, plays, status, feat, clients, now)
 	if err != nil {
 		return nil, err
 	}
 	snap := &snapshot{id: id, generation: generation, clientsKey: clientsKey, created: now, chunks: chunks}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.byID == nil {
 		s.byID = map[string]*snapshot{}
 	}

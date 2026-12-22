@@ -38,6 +38,7 @@ type Handler struct {
 	snaps snapshots
 
 	mu      sync.RWMutex
+	ctx     context.Context
 	syncer  *Syncer
 	tracker *Tracker // nil unless client tracking is on
 	formats FormatSource
@@ -106,6 +107,14 @@ func (h *Handler) Configure(syncer *Syncer, tracker *Tracker, problem string) {
 	h.syncer, h.tracker, h.problem = syncer, tracker, problem
 }
 
+// SetContext sets the lifecycle context for background work started by HTTP
+// requests (such as format backfill).
+func (h *Handler) SetContext(ctx context.Context) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.ctx = ctx
+}
+
 // SetFormatSource sets where the format backfill reads the catalog.
 func (h *Handler) SetFormatSource(src FormatSource) {
 	h.mu.Lock()
@@ -119,6 +128,7 @@ func (h *Handler) handleBackfill(req *pluginv1.HandleHTTPRequest) *pluginv1.Hand
 	_, tracker, _ := h.parts()
 	h.mu.RLock()
 	src := h.formats
+	bgCtx := h.ctx
 	h.mu.RUnlock()
 	if tracker == nil || src == nil {
 		return jsonResponse(http.StatusConflict, []byte(`{"error":"Turn on Track clients in the plugin's settings first."}`))
@@ -132,7 +142,7 @@ func (h *Handler) handleBackfill(req *pluginv1.HandleHTTPRequest) *pluginv1.Hand
 			return jsonResponse(http.StatusUnsupportedMediaType, []byte(`{"error":"Send JSON."}`))
 		}
 		plays, _ := h.Store.Snapshot()
-		status = tracker.StartBackfill(src, plays)
+		status = tracker.StartBackfill(bgCtx, src, plays)
 	default:
 		return text(http.StatusMethodNotAllowed, "method not allowed")
 	}
@@ -206,8 +216,10 @@ func (h *Handler) page(ctx context.Context, req *pluginv1.HandleHTTPRequest) *pl
 		return text(http.StatusInternalServerError, "page failed to render")
 	}
 	return &pluginv1.HandleHTTPResponse{StatusCode: http.StatusOK, Body: body.Bytes(), Headers: map[string]string{
-		"Content-Type":  "text/html; charset=utf-8",
-		"Cache-Control": "no-store",
+		"Content-Type":            "text/html; charset=utf-8",
+		"Cache-Control":           "no-store",
+		"X-Content-Type-Options":  "nosniff",
+		"Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'",
 	}}
 }
 
@@ -232,7 +244,11 @@ func (h *Handler) data(ctx context.Context, req *pluginv1.HandleHTTPRequest) *pl
 		if syncer != nil {
 			status = syncer.Status()
 		}
-		feat := features{Clients: tracker != nil, ClientsError: tracker.LastError()}
+		feat := features{
+			Clients:         tracker != nil,
+			ClientsError:    tracker.LastError(),
+			BackfillRunning: tracker != nil && tracker.Backfill().Running,
+		}
 		var err error
 		h.mu.RLock()
 		opts := h.options
@@ -245,8 +261,9 @@ func (h *Handler) data(ctx context.Context, req *pluginv1.HandleHTTPRequest) *pl
 		return jsonResponse(http.StatusNotFound, []byte(`{"error":"No such chunk."}`))
 	}
 	return &pluginv1.HandleHTTPResponse{StatusCode: http.StatusOK, Body: snap.chunks[index], Headers: map[string]string{
-		"Content-Type":  "application/gzip",
-		"Cache-Control": "no-store",
+		"Content-Type":           "application/gzip",
+		"Cache-Control":          "no-store",
+		"X-Content-Type-Options": "nosniff",
 	}}
 }
 
@@ -295,7 +312,8 @@ func asset(name string) *pluginv1.HandleHTTPResponse {
 		"Content-Type": contentType,
 		// The page references assets with a version query, so they can be
 		// cached for long.
-		"Cache-Control": "private, max-age=86400",
+		"Cache-Control":          "private, max-age=86400",
+		"X-Content-Type-Options": "nosniff",
 	}}
 }
 
@@ -315,14 +333,16 @@ func stringOf(v any) string {
 
 func text(status int, msg string) *pluginv1.HandleHTTPResponse {
 	return &pluginv1.HandleHTTPResponse{StatusCode: int32(status), Body: []byte(msg), Headers: map[string]string{
-		"Content-Type":  "text/plain; charset=utf-8",
-		"Cache-Control": "no-store",
+		"Content-Type":           "text/plain; charset=utf-8",
+		"Cache-Control":          "no-store",
+		"X-Content-Type-Options": "nosniff",
 	}}
 }
 
 func jsonResponse(status int, body []byte) *pluginv1.HandleHTTPResponse {
 	return &pluginv1.HandleHTTPResponse{StatusCode: int32(status), Body: body, Headers: map[string]string{
-		"Content-Type":  "application/json",
-		"Cache-Control": "no-store",
+		"Content-Type":           "application/json",
+		"Cache-Control":          "no-store",
+		"X-Content-Type-Options": "nosniff",
 	}}
 }

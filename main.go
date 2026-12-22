@@ -5,12 +5,15 @@ package main
 import (
 	"context"
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"os"
+	"os/signal"
 	goruntime "runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
@@ -29,19 +32,26 @@ var manifestJSON []byte
 func main() {
 	// go-plugin forwards the plugin's stderr to the host log.
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	a := &app{logger: logger, handler: &report.Handler{Store: report.NewStore(), State: hostState{}}}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	a := &app{ctx: ctx, logger: logger, handler: &report.Handler{Store: report.NewStore(), State: hostState{}}}
+	a.handler.SetContext(ctx)
 	sdkruntime.ServeManifestWithOptions(withPlatform(manifestJSON), version,
 		sdkruntime.CapabilityServers{HttpRoutes: a.handler},
 		sdkruntime.WithConfigure(a.configure),
 	)
+	stop()
+	a.wg.Wait()
 }
 
 // app wires settings to the background work. The host calls Configure once
 // per process start and restarts the plugin when settings change.
 type app struct {
+	ctx     context.Context
 	logger  *slog.Logger
 	handler *report.Handler
 	once    sync.Once
+	wg      sync.WaitGroup
 }
 
 func (a *app) configure(_ context.Context, entries []*pluginv1.ConfigEntry) error {
@@ -59,7 +69,11 @@ func (a *app) configure(_ context.Context, entries []*pluginv1.ConfigEntry) erro
 		var tracker *report.Tracker
 		if cfg.TrackClients {
 			tracker = report.NewTracker(lazy, hostState{}, a.logger)
-			go tracker.Run(context.Background())
+			a.wg.Add(1)
+			go func() {
+				defer a.wg.Done()
+				tracker.Run(a.ctx)
+			}()
 		}
 		a.handler.Configure(syncer, tracker, "")
 		a.handler.SetFormatSource(lazy)
@@ -67,24 +81,40 @@ func (a *app) configure(_ context.Context, entries []*pluginv1.ConfigEntry) erro
 			return report.RunCheck(ctx, lazy, cfg.TrackClients, time.Now())
 		}
 		a.handler.SetChecker(check)
-		go a.startupCheck(check)
-		go syncer.Run(context.Background())
+		a.wg.Add(2)
+		go func() {
+			defer a.wg.Done()
+			a.startupCheck(a.ctx, check)
+		}()
+		go func() {
+			defer a.wg.Done()
+			syncer.Run(a.ctx)
+		}()
 	})
 	return nil
 }
 
 // startupCheck checks the key once the host connection is up, so the page
 // and the host log say right away if something is wrong.
-func (a *app) startupCheck(check func(context.Context) report.CheckResult) {
+func (a *app) startupCheck(ctx context.Context, check func(context.Context) report.CheckResult) {
 	var r report.CheckResult
 	for attempt := 0; attempt < 12; attempt++ {
-		r = check(context.Background())
+		if ctx.Err() != nil {
+			return
+		}
+		r = check(ctx)
 		// Finding the address needs the host connection, which can arrive a
 		// moment after the plugin starts.
 		if len(r.Steps) == 0 || r.Steps[0].State != "fail" || sdkruntime.Host() != nil {
 			break
 		}
-		time.Sleep(5 * time.Second)
+		timer := time.NewTimer(5 * time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
 	}
 	a.handler.SetCheck(r)
 	if problem := r.FirstProblem(); problem != "" {
@@ -232,6 +262,14 @@ func (hostState) WriteInstanceState(ctx context.Context, key string, value []byt
 // withPlatform fills in supported_platforms, which the host requires, with
 // the platform this binary was built for.
 func withPlatform(manifest []byte) []byte {
-	platform := `"supported_platforms": [{"os": "` + goruntime.GOOS + `", "arch": "` + goruntime.GOARCH + `"}],`
-	return []byte(strings.Replace(string(manifest), `"capabilities": [`, platform+"\n  \"capabilities\": [", 1))
+	var doc map[string]any
+	if err := json.Unmarshal(manifest, &doc); err != nil {
+		panic("invalid embedded manifest.json: " + err.Error())
+	}
+	doc["supported_platforms"] = []map[string]string{{"os": goruntime.GOOS, "arch": goruntime.GOARCH}}
+	out, err := json.Marshal(doc)
+	if err != nil {
+		panic("marshal manifest.json: " + err.Error())
+	}
+	return out
 }

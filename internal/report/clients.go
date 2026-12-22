@@ -36,15 +36,19 @@ const (
 	clientPollEvery = 15 * time.Second
 	clientSaveEvery = 5 * time.Minute
 
-	stateKeyIndex   = "clients/index"
-	stateKeyFormats = "clients/formats"
-	stateKeyPrefix  = "clients/" // + slot number
+	stateKeyIndex        = "clients/index"
+	stateKeyFormats      = "clients/formats"       // legacy single-key formats
+	stateKeyFormatsIndex = "clients/formats/index" // sharded formats index + 404 items
+	stateKeyFormatPrefix = "clients/formats/"      // + chunk number (0..maxFormatSlots-1)
+	stateKeyPrefix       = "clients/"              // + slot number
 	// stateKeyCount is the old layout's chunk count (plain JSON chunks in
 	// clients/0…n-1); it's read once to migrate and then set to 0.
 	stateKeyCount = "clients/count"
 	// maxSlots leaves room in the host's 256 keys for the index, the old
-	// count key and the page settings.
-	maxSlots = 240
+	// count key, the page settings, and up to maxFormatSlots+1 format keys.
+	maxSlots         = 240
+	maxFormatSlots   = 8
+	maxNotFoundItems = 20000
 )
 
 // maxSlotBytes is the most a gzipped slot may hold (a var for tests).
@@ -116,8 +120,11 @@ type Tracker struct {
 	strs map[string]string
 	// changes counts updates, so cached page data can tell it is stale.
 	changes uint64
-	// files maps file IDs to their formats; filesDirty is set until saved.
+	// files maps file IDs to their formats; notFound remembers items that
+	// returned 404 during backfill so we don't re-query them. filesDirty is
+	// set until either is saved.
 	files      map[string]FileFormat
+	notFound   map[string]bool
 	filesDirty bool
 	// formatSave keeps the periodic save and a backfill's from writing
 	// clients/formats at once, which could leave the older copy saved.
@@ -129,7 +136,7 @@ type Tracker struct {
 func NewTracker(reader SessionReader, state StateStore, logger *slog.Logger) *Tracker {
 	return &Tracker{reader: reader, state: state, logger: logger, now: time.Now, sessions: map[string]ClientInfo{},
 		dirty: map[string]bool{}, index: slotIndex{Version: 2, Months: map[string][]int{}}, strs: map[string]string{},
-		files: map[string]FileFormat{}}
+		files: map[string]FileFormat{}, notFound: map[string]bool{}}
 }
 
 // Format returns the source format of a file, if the tracker has seen it.
@@ -331,10 +338,69 @@ func (t *Tracker) load(ctx context.Context) bool {
 	return true
 }
 
-// loadFormats reads the saved file formats; formats seen live since start
-// win over saved ones.
+// formatIndex is clients/formats/index: how many format chunks are stored
+// and which item IDs were confirmed missing (404) from Silo's catalog.
+type formatIndex struct {
+	Version int      `json:"v"`
+	Chunks  int      `json:"chunks"`
+	Missing []string `json:"missing,omitempty"`
+}
+
+func formatSlotKey(slot int) string { return fmt.Sprintf("%s%d", stateKeyFormatPrefix, slot) }
+
+// loadFormats reads the saved file formats (sharded index first, falling back
+// to the legacy single key); formats seen live since start win over saved ones.
 func (t *Tracker) loadFormats(ctx context.Context) bool {
-	raw, ok, err := t.state.ReadInstanceState(ctx, stateKeyFormats)
+	raw, ok, err := t.state.ReadInstanceState(ctx, stateKeyFormatsIndex)
+	if err != nil {
+		return false
+	}
+	if ok && len(raw) > 0 {
+		var idx formatIndex
+		zr, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil || json.NewDecoder(zr).Decode(&idx) != nil {
+			return true
+		}
+		saved := map[string]FileFormat{}
+		for i := 0; i < idx.Chunks && i < maxFormatSlots; i++ {
+			chunk, ok, err := t.state.ReadInstanceState(ctx, formatSlotKey(i))
+			if err != nil {
+				return false
+			}
+			if !ok || len(chunk) == 0 {
+				continue
+			}
+			zr, err := gzip.NewReader(bytes.NewReader(chunk))
+			if err != nil {
+				continue
+			}
+			var part map[string]FileFormat
+			if json.NewDecoder(zr).Decode(&part) == nil {
+				for id, f := range part {
+					saved[id] = f
+				}
+			}
+		}
+		t.mu.Lock()
+		for id, f := range saved {
+			if _, live := t.files[id]; !live {
+				t.files[id] = f
+			}
+		}
+		if t.notFound == nil {
+			t.notFound = map[string]bool{}
+		}
+		for _, id := range idx.Missing {
+			if len(t.notFound) < maxNotFoundItems {
+				t.notFound[id] = true
+			}
+		}
+		t.changes++
+		t.mu.Unlock()
+		return true
+	}
+
+	raw, ok, err = t.state.ReadInstanceState(ctx, stateKeyFormats)
 	if err != nil {
 		return false
 	}
@@ -357,7 +423,57 @@ func (t *Tracker) loadFormats(ctx context.Context) bool {
 	return true
 }
 
-// saveFormats writes the file formats when they changed.
+// encodeFormats gzips files into as few maxSlotBytes chunks as fit (up to
+// maxFormatSlots).
+func encodeFormats(files map[string]FileFormat) ([][]byte, error) {
+	if len(files) == 0 {
+		return nil, nil
+	}
+	ids := make([]string, 0, len(files))
+	for id := range files {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	encode := func(part []string) ([]byte, error) {
+		m := make(map[string]FileFormat, len(part))
+		for _, id := range part {
+			m[id] = files[id]
+		}
+		var buf bytes.Buffer
+		zw := gzip.NewWriter(&buf)
+		if err := json.NewEncoder(zw).Encode(m); err != nil {
+			return nil, err
+		}
+		if err := zw.Close(); err != nil {
+			return nil, err
+		}
+		return buf.Bytes(), nil
+	}
+	whole, err := encode(ids)
+	if err != nil || len(whole) <= maxSlotBytes {
+		return [][]byte{whole}, err
+	}
+	per := max(1, int(float64(len(ids))*float64(maxSlotBytes)*0.95/float64(len(whole))))
+	for {
+		var out [][]byte
+		fits := true
+		for i := 0; i < len(ids) && fits; i += per {
+			part, err := encode(ids[i:min(i+per, len(ids))])
+			if err != nil {
+				return nil, err
+			}
+			fits = len(part) <= maxSlotBytes || per == 1
+			out = append(out, part)
+		}
+		if fits {
+			return out, nil
+		}
+		per = max(1, per*9/10)
+	}
+}
+
+// saveFormats writes the file formats and known-missing item IDs when they
+// changed, sharding across up to maxFormatSlots keys.
 func (t *Tracker) saveFormats(ctx context.Context) {
 	t.formatSave.Lock()
 	defer t.formatSave.Unlock()
@@ -366,24 +482,53 @@ func (t *Tracker) saveFormats(ctx context.Context) {
 		t.mu.Unlock()
 		return
 	}
-	var buf bytes.Buffer
-	zw := gzip.NewWriter(&buf)
-	err := json.NewEncoder(zw).Encode(t.files)
-	if err == nil {
-		err = zw.Close()
+	filesCopy := make(map[string]FileFormat, len(t.files))
+	for id, f := range t.files {
+		filesCopy[id] = f
+	}
+	missing := make([]string, 0, len(t.notFound))
+	for id := range t.notFound {
+		missing = append(missing, id)
 	}
 	t.filesDirty = false
 	t.mu.Unlock()
-	if err == nil && buf.Len() > maxSlotBytes {
-		// Retrying wouldn't shrink it; the saved copy stays as it was.
-		t.logger.Warn("file formats are too large to save", "bytes", buf.Len())
+
+	sort.Strings(missing)
+	parts, err := encodeFormats(filesCopy)
+	if err != nil {
+		t.logger.Warn("encoding file formats failed", "error", err)
+		t.mu.Lock()
+		t.filesDirty = true
+		t.mu.Unlock()
 		return
 	}
+	if len(parts) > maxFormatSlots {
+		t.logger.Warn("file formats exceed slot limit; saving first slots only", "needed", len(parts), "max", maxFormatSlots)
+		parts = parts[:maxFormatSlots]
+	}
+	for i, part := range parts {
+		if err := t.state.WriteInstanceState(ctx, formatSlotKey(i), part); err != nil {
+			t.logger.Warn("saving file formats failed", "error", err)
+			t.mu.Lock()
+			t.filesDirty = true
+			t.mu.Unlock()
+			return
+		}
+	}
+	var idxBuf bytes.Buffer
+	zw := gzip.NewWriter(&idxBuf)
+	err = json.NewEncoder(zw).Encode(formatIndex{Version: 2, Chunks: len(parts), Missing: missing})
 	if err == nil {
-		err = t.state.WriteInstanceState(ctx, stateKeyFormats, buf.Bytes())
+		err = zw.Close()
+	}
+	if err == nil && idxBuf.Len() <= maxSlotBytes {
+		err = t.state.WriteInstanceState(ctx, stateKeyFormatsIndex, idxBuf.Bytes())
+	} else if err == nil {
+		t.logger.Warn("file formats index is too large to save", "bytes", idxBuf.Len())
+		return
 	}
 	if err != nil {
-		t.logger.Warn("saving file formats failed", "error", err)
+		t.logger.Warn("saving file formats index failed", "error", err)
 		t.mu.Lock()
 		t.filesDirty = true
 		t.mu.Unlock()
@@ -538,10 +683,6 @@ func (t *Tracker) save(ctx context.Context) {
 			index.Months[m] = slots
 		}
 	}
-	migrating := t.migrating
-	t.dirty = map[string]bool{}
-	t.mu.Unlock()
-
 	// Slots the old index uses stay untouched until the new index is saved.
 	busy := map[int]bool{}
 	for _, slots := range t.index.Months {
@@ -549,9 +690,13 @@ func (t *Tracker) save(ctx context.Context) {
 			busy[s] = true
 		}
 	}
+	migrating := t.migrating
 	for i := range migrating {
 		busy[i] = true
 	}
+	t.dirty = map[string]bool{}
+	t.mu.Unlock()
+
 	kept := func() int {
 		n := 0
 		for _, slots := range index.Months {
@@ -565,6 +710,12 @@ func (t *Tracker) save(ctx context.Context) {
 	}
 	dropped := []string{}
 	for kept()+need > maxSlots || freeSlots(busy, index) < need {
+		// If only one month remains and it fits within maxSlots, reuse its
+		// own old slots rather than dropping the newest month completely.
+		if len(index.Months) == 0 && len(encoded) == 1 && need <= maxSlots {
+			clear(busy)
+			break
+		}
 		oldest := oldestMonth(index, encoded)
 		if oldest == "" {
 			break
@@ -579,21 +730,6 @@ func (t *Tracker) save(ctx context.Context) {
 			delete(index.Months, oldest)
 		}
 		dropped = append(dropped, oldest)
-	}
-	if len(dropped) > 0 {
-		t.logger.Warn("client tracking storage is full; dropped the oldest months", "months", dropped)
-		t.mu.Lock()
-		gone := map[string]bool{}
-		for _, m := range dropped {
-			gone[m] = true
-		}
-		for id, info := range t.sessions {
-			if gone[info.month()] {
-				delete(t.sessions, id)
-			}
-		}
-		t.changes++
-		t.mu.Unlock()
 	}
 
 	used := map[int]bool{}
@@ -610,8 +746,12 @@ func (t *Tracker) save(ctx context.Context) {
 	sort.Strings(newMonths)
 	for _, m := range newMonths {
 		for _, part := range encoded[m] {
-			for busy[next] || used[next] {
+			for next < maxSlots && (busy[next] || used[next]) {
 				next++
+			}
+			if next >= maxSlots {
+				t.saveFailed(fmt.Errorf("no free storage slot available"), newMonths)
+				return
 			}
 			if err := t.state.WriteInstanceState(ctx, slotKey(next), part); err != nil {
 				t.saveFailed(err, newMonths)
@@ -633,6 +773,19 @@ func (t *Tracker) save(ctx context.Context) {
 	t.mu.Lock()
 	t.index = index
 	t.migrating = 0
+	if len(dropped) > 0 {
+		t.logger.Warn("client tracking storage is full; dropped the oldest months", "months", dropped)
+		gone := map[string]bool{}
+		for _, m := range dropped {
+			gone[m] = true
+		}
+		for id, info := range t.sessions {
+			if gone[info.month()] {
+				delete(t.sessions, id)
+			}
+		}
+		t.changes++
+	}
 	t.mu.Unlock()
 }
 

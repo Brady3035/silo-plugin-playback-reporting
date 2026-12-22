@@ -291,8 +291,14 @@
     const rest = [];
     for (let i = 1; i < first.chunks; i++) rest.push(i);
     const chunks = [first];
+    const setLoading = (msg) => {
+      statusEl.textContent = msg;
+      const loadingMsg = $("loading") && $("loading").querySelector("p");
+      if (loadingMsg) loadingMsg.textContent = msg;
+    };
     // Fetch the rest a few at a time, all from the same snapshot.
     while (rest.length) {
+      if (first.chunks > 1) setLoading(`Loading playback history (${num(chunks.length)} of ${num(first.chunks)} chunks)…`);
       const batch = rest.splice(0, 3).map((i) => fetchJSON(`data?snapshot=${encodeURIComponent(first.snapshot)}&chunk=${i}`));
       chunks.push(...(await Promise.all(batch)));
     }
@@ -309,6 +315,7 @@
       statusEl.classList.add("error");
       return;
     }
+    statusEl.classList.remove("error");
     const parts = [];
     if (!st.ready) parts.push("Still reading Silo's history — reload in a moment for the full picture.");
     parts.push(`${num(state.plays.length)} plays`);
@@ -339,7 +346,7 @@
   const URL_KEYS = {
     activity: ["range", "from", "to", "cat", "measure", "stack", "profiles"],
     users: ["user", "profile", "range", "from", "to"],
-    breakdown: ["range", "from", "to", "measure", "chart", "limit", "user"],
+    breakdown: ["range", "from", "to", "measure", "chart", "limit", "user", "profiles"],
     history: ["range", "from", "to", "cat"],
   };
   const TABLE_TABS = ["users", "history"];
@@ -490,10 +497,10 @@
     if (r === "year") return [new Date(new Date().getFullYear(), 0, 1).getTime(), Infinity];
     if (r === "custom") {
       const f = setting(tab, "from", ""), t = setting(tab, "to", "");
-      return [f ? new Date(f + "T00:00").getTime() : 0, t ? new Date(t + "T00:00").getTime() + DAY : Infinity];
+      return [f ? new Date(f + "T00:00").getTime() : 0, t ? shiftDays(new Date(t + "T00:00").getTime(), 1) : Infinity];
     }
     const n = Number(r) || 30;
-    return [today - (n - 1) * DAY, Infinity];
+    return [shiftDays(today, -(n - 1)), Infinity];
   }
   const inRange = (plays, [from, to]) => plays.filter((p) => p.ended >= from && p.ended < to);
 
@@ -948,7 +955,6 @@
     return el("div", { class: "donut-wrap" }, root, keysEl);
   }
 
-  // barList is a ranked list with proportional bars.
   // barList is a ranked list with proportional bars. pick, when given,
   // makes each row open something (with its hint as the tooltip).
   function barList(groups, label, valueText, subText, color, limit, pick) {
@@ -966,7 +972,7 @@
       el("span", { class: "name", title: label(g), text: label(g) }),
       el("span", { class: "num", text: valueText(g) }),
       subText ? el("span", { class: "sub", text: subText(g) }) : null,
-      el("div", { class: "track" }, el("div", { class: "fill", style: `width:${(g.value / top) * 100}%${color ? `;background:${color(g)}` : ""}` })))));
+      el("div", { class: "track" }, el("div", { class: "fill", style: `width:${(g.value / top) * 100}%${color ? `;background:${color(g, i)}` : ""}` })))));
     const n = limit || groups.length;
     draw(n);
     if (groups.length <= n) return list;
@@ -1055,7 +1061,6 @@
   }
 
   const MEASURE_OPTIONS = [["time", "Time"], ["smart", "Smart plays"], ["plays", "Plays"]];
-  // Audiobooks only appear where there has been audiobook activity.
   // Audiobooks are part of the reports only when turned on under Customize;
   // otherwise their plays are left out everywhere.
   let showAudiobooks = false;
@@ -1081,7 +1086,7 @@
       const plays = byCat(inRange(state.plays, range), setting(T, "cat", "all"));
       if (!plays.length) { content.replaceChildren(panel("Activity", empty())); return; }
       const from = range[0] > 0 ? range[0] : startOfDay(plays[plays.length - 1].ended);
-      const to = Math.min(range[1], startOfDay(Date.now()) + DAY);
+      const to = Math.min(range[1], shiftDays(startOfDay(Date.now()), 1));
       const b = buckets(from, to);
       const key = stack === "user" ? (split ? (p) => p.profileKey : (p) => p.userId) : stack === "stream" ? (p) => p.stream : (p) => p.cat;
       const name = stack === "user" ? (g) => (split ? who(g.items[0]) : g.items[0].user) : stack === "stream" ? (g) => STREAM_LABEL[g.key] : (g) => CAT_LABEL[g.key];
@@ -1412,13 +1417,30 @@
   // onClear, when given, runs instead of the table's own "Clear filters"
   // (History uses it to also undo a drill-down's date range).
   function sessions(plays, pageKey, onClear) {
-    plays = plays.slice().sort((a, b) => (b.started || b.ended) - (a.started || a.ended));
     const showUser = pageKey !== "users";
     const cols = sessionColumns(showUser);
     if (!state.tableFilters) state.tableFilters = {};
+    if (!state.tableSort) state.tableSort = {};
     const f = state.tableFilters[pageKey] || (state.tableFilters[pageKey] = { text: "", values: {}, min: 0, extra: [] });
     if (!f.extra) f.extra = [];
+    const sortState = state.tableSort[pageKey] || (state.tableSort[pageKey] = { key: "started", dir: -1 });
     let rows = plays;
+
+    const sortVal = (col, p) => {
+      if (col.key === "started") return p.started || p.ended;
+      if (col.key === "watched") return p.watched;
+      if (col.key === "title") return titleText(p);
+      return (col.value ? col.value(p) : String(col.cell(p))).toLowerCase();
+    };
+    const sortRows = (list) => {
+      const col = cols.find((c) => c.key === sortState.key) || cols[0];
+      const dir = sortState.dir;
+      return list.slice().sort((a, b) => {
+        const av = sortVal(col, a), bv = sortVal(col, b);
+        const cmp = typeof av === "number" ? av - bv : av.localeCompare(bv);
+        return cmp !== 0 ? cmp * dir : ((b.started || b.ended) - (a.started || a.ended));
+      });
+    };
 
     const count = el("h2");
     const exportBtn = el("button", { type: "button", class: "small", text: "Export CSV", onclick: () => csv(rows) });
@@ -1500,7 +1522,16 @@
 
     const table = (page) => el("div", { class: "table-wrap" }, el("table", {},
       el("thead", {}, el("tr", {}, cols.map((c) => {
-        const th = el("th", { class: c.cls === "num" ? "num" : null }, c.label);
+        const active = sortState.key === c.key;
+        const toggleSort = () => {
+          if (sortState.key === c.key) sortState.dir = -sortState.dir;
+          else { sortState.key = c.key; sortState.dir = c.key === "started" || c.key === "watched" ? -1 : 1; }
+          state.page[pageKey] = 0;
+          draw();
+        };
+        const sortBtn = el("button", { type: "button", class: "th-sort" + (active ? " on" : ""), onclick: toggleSort },
+          c.label, active ? el("span", { class: "sort-dir", "aria-hidden": "true", text: sortState.dir > 0 ? " ▲" : " ▼" }) : null);
+        const th = el("th", { class: c.cls === "num" ? "num" : null, "aria-sort": active ? (sortState.dir > 0 ? "ascending" : "descending") : "none" }, sortBtn);
         if (c.kind === "values" || c.kind === "min") {
           const on = c.kind === "min" ? f.min > 0 : Boolean(f.values[c.key]);
           const b = el("button", { type: "button", class: "th-filter" + (on ? " on" : ""), "aria-label": `Filter ${c.label}`, "aria-haspopup": "dialog", "aria-expanded": "false" }, FUNNEL());
@@ -1531,7 +1562,7 @@
       }))))));
 
     const draw = () => {
-      rows = filterPlays(plays, cols, f);
+      rows = sortRows(filterPlays(plays, cols, f));
       const filtered = rows.length !== plays.length;
       count.textContent = filtered ? `Playback sessions (${num(rows.length)} of ${num(plays.length)})` : `Playback sessions (${num(plays.length)})`;
       exportBtn.disabled = !rows.length;
@@ -1550,7 +1581,9 @@
         rows.some((p) => p.estimated) ? el("p", { class: "note", text: "≈ marks plays recorded before Silo measured watch time; their watch time is an estimate." }) : null].filter(Boolean));
     };
     draw();
-    const fill = pageKey === "history" && state.features.clients && plays.some((p) => p.format === NO_FORMAT) ? fillFormatsButton() : null;
+    const canFill = pageKey === "history" && state.features.clients &&
+      (state.features.backfill_running || state.features.missing_formats || (state.features.missing_formats === undefined && plays.some((p) => p.format === NO_FORMAT)));
+    const fill = canFill ? fillFormatsButton() : null;
     return el("section", { class: "panel sessions" },
       el("div", { class: "panel-head" }, count, el("div", { class: "head-actions" }, fill, exportBtn)),
       el("div", { class: "table-tools" }, search, chips),
@@ -1587,13 +1620,23 @@
     btn.onclick = async () => {
       btn.disabled = true;
       try {
+        state.features.backfill_running = true;
         await follow(await ask("POST"));
+        state.features.backfill_running = false;
       } catch (e) {
         btn.disabled = false;
         if (e.expired) say("Still running · Reload later", "The page's access ran out; the plugin keeps filling in formats.");
-        else say("Couldn't fill in formats", e.message);
+        else { state.features.backfill_running = false; say("Couldn't fill in formats", e.message); }
       }
     };
+    if (state.features.backfill_running) {
+      btn.disabled = true;
+      ask("GET").then(follow).then(() => { state.features.backfill_running = false; }).catch((e) => {
+        btn.disabled = false;
+        if (e.expired) say("Still running · Reload later", "The page's access ran out; the plugin keeps filling in formats.");
+        else { state.features.backfill_running = false; say("Fill in formats", e.message); }
+      });
+    }
     return btn;
   }
 
@@ -1672,6 +1715,7 @@
       const measure = setting(T, "measure", "time");
       const fmt = fmtBy(measure);
       const user = setting(T, "user", "");
+      const split = setting(T, "profiles", "0") === "1";
       const plays = inRange(state.plays, bounds(T, D)).filter((p) => !user || p.userId === user);
       const viewers = (g) => new Set(g.items.map((p) => p.userId)).size;
       const smartUnit = { movies: "× watched", tv: " episodes", audiobooks: "× listened", other: "×" };
@@ -1735,7 +1779,7 @@
             origin: { tab: T, label: name(g) + (user ? ` · ${userName}` : "") } });
         };
         if (chart === "list") {
-          return panel(head, barList(groups, name, (g) => amount(g.value), sub, (g) => color(g, groups.indexOf(g)), limit,
+          return panel(head, barList(groups, name, (g) => amount(g.value), sub, (g, i) => color(g, i), limit,
             { hint: (g) => `Open ${name(g)} in History`, open }));
         }
         const top = groups.slice(0, limit), rest = groups.slice(limit);
@@ -1747,9 +1791,12 @@
         return panel(head, donut(slices, "", "", amount, { pie: true, size: 200,
           open: (i) => open(top[i]), hint: (i) => (i < top.length ? "see these plays in History" : null) }));
       };
-      // Users is left out when one user is picked, where it would always be 100%.
-      const usersSection = () => shareSection("Users", plays, (p) => p.userId, (g) => g.items[0].user, (g, i) => seriesColor(i), "user",
-        (g) => ({ extra: [{ k: "user", v: g.key, l: `User: ${g.items[0].user}` }] }));
+      // Users is left out when one user is picked (unless separating profiles).
+      const usersSection = () => split
+        ? shareSection("Profiles", plays, (p) => p.profileKey, (g) => who(g.items[0]), (g, i) => seriesColor(i), "profile",
+            (g) => ({ extra: [{ k: "profile", v: g.key, l: `Profile: ${who(g.items[0])}` }] }))
+        : shareSection("Users", plays, (p) => p.userId, (g) => g.items[0].user, (g, i) => seriesColor(i), "user",
+            (g) => ({ extra: [{ k: "user", v: g.key, l: `User: ${g.items[0].user}` }] }));
       const streamSection = () => shareSection("Stream type", plays, (p) => p.stream, (g) => STREAM_LABEL[g.key] || g.key, (g) => streamColor(g.key), "type",
         (g) => ({ values: { stream: STREAM_LABEL[g.key] } }));
       // Clients only covers plays that started while client tracking was on.
@@ -1759,7 +1806,7 @@
       // The tiles that apply here, in the saved order (or the one being
       // arranged); the grid fits as many columns as the page has room for.
       const tiles = {
-        users: () => (user ? null : usersSection()),
+        users: () => (user && !split ? null : usersSection()),
         stream: streamSection,
         clients: () => (state.features.clients ? clientSection() : null),
         movies: () => section("movies", "Movies", (p) => p.itemId, (g) => g.items[0].title),
@@ -1783,7 +1830,8 @@
       segmented("View", T, "measure", MEASURE_OPTIONS, "time", draw),
       segmented("Chart", T, "chart", [["list", "List"], ["pie", "Pie"]], "list", draw),
       selectControl("Show", T, "limit", [["5", "Top 5"], ["10", "Top 10"], ["20", "Top 20"], ["50", "Top 50"], ["all", "All"]], "10", draw),
-      selectControl("User", T, "user", userOpts, "", draw), arrangeBar), content);
+      selectControl("User", T, "user", userOpts, "", draw),
+      checkbox("Separate profiles", T, "profiles", draw), arrangeBar), content);
     draw();
   }
 
@@ -1829,7 +1877,11 @@
   }
 
   function csv(plays) {
-    const q = (s) => `"${String(s).replace(/"/g, '""')}"`;
+    const q = (s) => {
+      let str = String(s);
+      if (typeof s === "string" && /^[=+\-@\t\r]/.test(str)) str = "'" + str;
+      return `"${str.replace(/"/g, '""')}"`;
+    };
     const lines = [["ended_at", "started_at", "user", "profile", "title", "series", "season", "episode", "type", "stream", "watched_seconds", "watched_is_estimate", "duration_seconds", "smart_plays", "completed", "client", "location", "resolution", "video", "audio"].join(",")];
     for (const p of plays) lines.push([new Date(p.ended).toISOString(), new Date(p.started).toISOString(), p.user, p.profile, p.title, p.series,
       p.series ? p.season : "", p.series ? p.episode : "", p.type, p.stream, p.watched, p.estimated, p.duration || "", p.smart.toFixed(3), p.completed, p.client, p.location,

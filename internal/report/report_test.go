@@ -198,13 +198,13 @@ func TestEncodeChunksSplitsAndIndexes(t *testing.T) {
 		col[name] = i
 	}
 	row := c.Plays[0]
-	at := func(name string) int { return int(row[col[name]].(float64)) }
+	at := func(name string) int { return int(row[col[name]]) }
 	if c.Dict.Series[at("series")] != "Show" || at("season") != 2 || at("episode") != 4 || at("watched") != 42 ||
 		c.Dict.Clients[at("client")] != "Silo for iOS" || c.Dict.Methods[at("live_method")] != "transcode" ||
 		c.Dict.Locations[at("location")] != "remote" {
 		t.Fatalf("first row decodes wrong: %v with %+v", row, c.Dict)
 	}
-	if second := c.Plays[1]; int(second[col["client"]].(float64)) != -1 {
+	if second := c.Plays[1]; int(second[col["client"]]) != -1 {
 		t.Fatalf("untracked play has a client: %v", second)
 	}
 }
@@ -230,7 +230,7 @@ func TestEncodeChunksFallsBackToHistoryClientAndAddsFormat(t *testing.T) {
 	for i, name := range c.Columns {
 		col[name] = i
 	}
-	at := func(row int, name string) int { return int(c.Plays[row][col[name]].(float64)) }
+	at := func(row int, name string) int { return int(c.Plays[row][col[name]]) }
 	if c.Dict.Clients[at(0, "client")] != "Silo for iOS" || c.Dict.Clients[at(1, "client")] != "Silo for Android" ||
 		c.Dict.Locations[at(1, "location")] != "local" || at(2, "client") != -1 || at(2, "location") != -1 {
 		t.Fatalf("clients decode wrong: %v with %+v", c.Plays, c.Dict)
@@ -282,6 +282,8 @@ func TestHandlerAccessAndAssets(t *testing.T) {
 	}
 	if resp, _ := h.Handle(t.Context(), request("/", "admin", nil)); !strings.Contains(string(resp.GetBody()), "Add an API key.") {
 		t.Fatal("unconfigured page does not say what is missing")
+	} else if resp.GetHeaders()["X-Content-Type-Options"] != "nosniff" || !strings.Contains(resp.GetHeaders()["Content-Security-Policy"], "script-src 'self'") {
+		t.Fatalf("page missing security headers: %+v", resp.GetHeaders())
 	}
 }
 
@@ -773,5 +775,68 @@ func TestSyncerWaitsOutRateLimits(t *testing.T) {
 	s.lastFull = time.Time{}
 	if err := s.syncOnce(t.Context()); err == nil || len(f.calls) != syncMaxRateLimited+1 || !strings.Contains(s.Status().LastError, "429") {
 		t.Fatalf("persistent 429: err=%v calls=%d status=%+v", err, len(f.calls), s.Status())
+	}
+}
+
+func TestTrackerShardsFormatsAndReadsLegacyFormats(t *testing.T) {
+	defer func(old int) { maxSlotBytes = old }(maxSlotBytes)
+	maxSlotBytes = 2 << 10
+	state := memState{}
+	tr := NewTracker(nil, state, quiet)
+	tr.mu.Lock()
+	for i := range 500 {
+		tr.files[fmt.Sprintf("file-%05d-%x", i, i*2654435761)] = FileFormat{Resolution: "2160p", Video: "hevc", Audio: "truehd", Channels: 8}
+	}
+	tr.notFound["gone-1"] = true
+	tr.filesDirty = true
+	tr.mu.Unlock()
+
+	tr.saveFormats(t.Context())
+	if _, ok := state[stateKeyFormatsIndex]; !ok {
+		t.Fatal("formats index not written")
+	}
+	if _, ok := state[formatSlotKey(1)]; !ok {
+		t.Fatal("expected formats to shard across multiple slots")
+	}
+
+	restored := NewTracker(nil, state, quiet)
+	if !restored.load(t.Context()) {
+		t.Fatal("load failed")
+	}
+	if len(restored.files) != 500 || !restored.notFound["gone-1"] {
+		t.Fatalf("restored %d files, notFound=%v", len(restored.files), restored.notFound)
+	}
+
+	// Legacy single-key clients/formats still loads when no sharded index exists.
+	legacyState := memState{}
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	_ = json.NewEncoder(zw).Encode(map[string]FileFormat{"legacy-1": {Resolution: "1080p", Video: "h264"}})
+	_ = zw.Close()
+	legacyState[stateKeyFormats] = buf.Bytes()
+	legacyTr := NewTracker(nil, legacyState, quiet)
+	if !legacyTr.load(t.Context()) {
+		t.Fatal("legacy load failed")
+	}
+	if f, ok := legacyTr.Format("legacy-1"); !ok || f.Resolution != "1080p" {
+		t.Fatalf("legacy format = %+v %v", f, ok)
+	}
+}
+
+func TestSnapshotCacheRespectsClientsErrorChange(t *testing.T) {
+	store := NewStore()
+	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	store.Upsert([]Play{PlayFrom(entry("a", base, 60, ptr(60.0)))})
+	var snaps snapshots
+	s1, err := snaps.current(store, Status{Ready: true}, features{Clients: true}, nil, nil, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := snaps.current(store, Status{Ready: true}, features{Clients: true, ClientsError: "poll failed"}, nil, nil, base.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s1.id == s2.id {
+		t.Fatal("reused cached snapshot after ClientsError changed")
 	}
 }
