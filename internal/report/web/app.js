@@ -981,26 +981,48 @@
       el("div", { class: "value", text: value }), sub ? el("div", { class: "sub", text: sub }) : null, delta || null);
   }
 
-  // previousPeriod is the stretch just before [from, to) with the same
-  // length — or, for "This year", the same dates last year. It is null for
-  // "All time", and when the history doesn't reach back that far (a
-  // comparison with a half-covered period would mislead).
+  function shiftDays(ms, delta) {
+    const d = new Date(ms);
+    d.setDate(d.getDate() + delta);
+    return d.getTime();
+  }
+
+  // previousPeriod returns the current and previous stretches to compare in
+  // the Activity tile deltas. Incomplete today is excluded so a partial day
+  // never makes the comparison dip: rolling N-day presets compare the last N
+  // completed days against the N completed days before them, while "This year"
+  // and custom ranges that include today end at local midnight today. Returns
+  // null for "All time", when no completed days exist, or when the history
+  // doesn't reach back far enough (a half-covered period would mislead).
   function previousPeriod(tab, fallback, from, to) {
     const r = setting(tab, "range", fallback);
     if (r === "all" || !(to > from)) return null;
-    let a, b, label, where;
+    const today = startOfDay(Date.now());
+    const exclToday = to > today;
+    let curA, curB, a, b, label, where;
     if (r === "year") {
-      const s = new Date(from), e = new Date(to);
+      curA = from; curB = exclToday ? today : to;
+      if (!(curB > curA)) return null;
+      const s = new Date(curA), e = new Date(curB);
       s.setFullYear(s.getFullYear() - 1); e.setFullYear(e.getFullYear() - 1);
       a = s.getTime(); b = e.getTime(); label = "same dates last year"; where = "on the same dates last year";
+    } else if (r === "custom") {
+      curA = from; curB = exclToday ? today : to;
+      if (!(curB > curA)) return null;
+      const days = Math.round((curB - curA) / DAY);
+      a = shiftDays(curA, -days); b = curA; label = `previous ${num(days)} ${days === 1 ? "day" : "days"}`; where = `in the ${label}`;
     } else {
-      const days = Math.round((to - from) / DAY), s = new Date(from);
-      s.setDate(s.getDate() - days);
-      a = s.getTime(); b = from; label = `previous ${num(days)} ${days === 1 ? "day" : "days"}`; where = `in the ${label}`;
+      const days = Number(r) || 30;
+      curB = today; curA = shiftDays(today, -days);
+      b = curA; a = shiftDays(curA, -days);
+      label = `previous ${num(days)} ${days === 1 ? "day" : "days"}`; where = `in the ${label}`;
     }
     const oldest = state.allPlays && state.allPlays.length ? state.allPlays[state.allPlays.length - 1].ended : Infinity;
     if (oldest > a) return null;
-    return { range: [a, b], label, where, span: `${dateFmt.format(a)} – ${dateFmt.format(b - 1)}` };
+    return {
+      curRange: [curA, curB], curSpan: `${dateFmt.format(curA)} – ${dateFmt.format(curB - 1)}`,
+      range: [a, b], label, where, span: `${dateFmt.format(a)} – ${dateFmt.format(b - 1)}`, exclToday,
+    };
   }
   function deltaLine(text, dir, title) {
     return el("div", { class: `delta ${dir}`, title },
@@ -1008,7 +1030,9 @@
   }
   // change compares two amounts as a percentage.
   function change(now, then, prev, fmtThen) {
-    const title = `${fmtThen(then)} ${prev.where} (${prev.span})`;
+    const title = prev.exclToday
+      ? `${fmtThen(now)} (${prev.curSpan}, excl. today) vs ${fmtThen(then)} ${prev.where} (${prev.span})`
+      : `${fmtThen(then)} ${prev.where} (${prev.span})`;
     if (then <= 0) return now > 0 ? deltaLine(`new vs ${prev.label}`, "up", title) : null;
     const d = (now - then) / then;
     if (Math.abs(d) < 0.005) return deltaLine(`same as ${prev.label}`, "flat", title);
@@ -1018,7 +1042,9 @@
   // pointsChange compares two shares in percentage points.
   function pointsChange(now, then, prev) {
     const d = Math.round((now - then) * 100);
-    const title = `${Math.round(then * 100)}% ${prev.where} (${prev.span})`;
+    const title = prev.exclToday
+      ? `${Math.round(now * 100)}% (${prev.curSpan}, excl. today) vs ${Math.round(then * 100)}% ${prev.where} (${prev.span})`
+      : `${Math.round(then * 100)}% ${prev.where} (${prev.span})`;
     if (!d) return deltaLine(`same as ${prev.label}`, "flat", title);
     return deltaLine(`${Math.abs(d)} pts vs ${prev.label}`, d > 0 ? "up" : "down", title);
   }
@@ -1060,8 +1086,10 @@
       const key = stack === "user" ? (split ? (p) => p.profileKey : (p) => p.userId) : stack === "stream" ? (p) => p.stream : (p) => p.cat;
       const name = stack === "user" ? (g) => (split ? who(g.items[0]) : g.items[0].user) : stack === "stream" ? (g) => STREAM_LABEL[g.key] : (g) => CAT_LABEL[g.key];
       const groups = groupBy(plays, key, measure);
+      const people = stack === "user" ? groups.slice() : groupBy(plays, split ? (p) => p.profileKey : (p) => p.userId, measure);
       const orderFixed = stack === "stream" ? STREAMS.map((s) => s[0]) : stack === "cat" ? CATS.map((c) => c[0]) : null;
       if (orderFixed) groups.sort((a, b2) => orderFixed.indexOf(a.key) - orderFixed.indexOf(b2.key));
+      else groups.sort((a, b2) => name(a).localeCompare(name(b2)));
       // drill: how History narrows to one series when its segment is clicked.
       const catOffered = new Set(catFilter().map(([v]) => v));
       const drillFor = (g) => {
@@ -1079,7 +1107,6 @@
         for (const p of s.items) { const i = b.column(p.day); if (i >= 0) values[i] += f(p); }
       }
       const what = { time: "Watch time", plays: "Plays", smart: "Smart plays" }[measure];
-      const people = stack === "user" ? groups : groupBy(plays, split ? (p) => p.profileKey : (p) => p.userId, measure);
       const colorOf = new Map(groups.map((g, i) => [g.key, seriesColor(i)]));
       const cat = setting(T, "cat", "all");
       // Clicking a column opens its dates in History; a segment also narrows
@@ -1095,8 +1122,9 @@
           extra: [{ k: "slot", v: [wd, h, during ? "during" : "start"], l: `${during ? "Playing" : "Started"} ${slotLabel(wd, h)}` }],
           origin: { tab: T, label: slotLabel(wd, h) } });
       };
-      // Each tile compares with the period just before this one.
+      // Each tile compares with the period just before this one (excluding today).
       const prev = previousPeriod(T, D, from, to);
+      const cur = prev && byCat(inRange(state.plays, prev.curRange), cat);
       const before = prev && byCat(inRange(state.plays, prev.range), cat);
       const peopleCount = (list) => new Set(list.map(split ? (p) => p.profileKey : (p) => p.userId)).size;
       const transRate = (list) => (list.length ? list.filter((p) => p.stream === "transcode").length / list.length : 0);
@@ -1104,13 +1132,13 @@
       content.replaceChildren(
         el("div", { class: "tiles" },
           tile("Watch time", hours(sum(plays, (p) => p.watched)), plays.some((p) => p.estimated) ? "≈ includes estimated older plays" : null, null,
-            before && delta(sum(plays, (p) => p.watched), sum(before, (p) => p.watched), hours)),
+            before && delta(sum(cur, (p) => p.watched), sum(before, (p) => p.watched), hours)),
           tile("Smart plays", dec(sum(plays, (p) => p.smart)), "watch time ÷ length", null,
-            before && delta(sum(plays, (p) => p.smart), sum(before, (p) => p.smart), dec)),
-          tile("Plays", num(plays.length), null, null, before && delta(plays.length, before.length, num)),
-          tile(split ? "Active profiles" : "Active users", num(people.length), null, null, before && delta(people.length, peopleCount(before), num)),
+            before && delta(sum(cur, (p) => p.smart), sum(before, (p) => p.smart), dec)),
+          tile("Plays", num(plays.length), null, null, before && delta(cur.length, before.length, num)),
+          tile(split ? "Active profiles" : "Active users", num(people.length), null, null, before && delta(peopleCount(cur), peopleCount(before), num)),
           tile("Transcoded", pct(plays.filter((p) => p.stream === "transcode").length, plays.length), "of plays", null,
-            before && before.length ? pointsChange(transRate(plays), transRate(before), prev) : null)),
+            before && cur.length && before.length ? pointsChange(transRate(cur), transRate(before), prev) : null)),
         panel(`${what} per ${b.unit}`, ...stackedColumns(b, series, fmt, what, pickColumn)),
         el("div", { class: "grid2" },
           panel(split ? "By profile" : "By user", barList(people, (g) => (split ? who(g.items[0]) : g.items[0].user), (g) => fmt(g.value),
