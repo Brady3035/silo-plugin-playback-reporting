@@ -25,14 +25,16 @@ const (
 	maxPages = 50000
 )
 
-// History paging stays well below Silo's default per-key limit (20 requests a
+// History paging stays below Silo's default per-key limit (20 requests a
 // second, burst 20), which the sync shares with live-session polling, format
-// backfill and startup checks. Page 1 runs immediately; later pages wait
-// syncPageEvery. A 429 waits for Silo's Retry-After (syncRetryAfter when it
-// sends none, capped at a minute) and retries the same page up to
-// syncMaxRateLimited times before failing the sync. Vars for tests.
+// backfill and startup checks. Page requests start at least syncPageEvery
+// apart (about 14 a second), counted from the start of the previous request,
+// so a slow page doesn't add a wait on top. A 429 waits for Silo's
+// Retry-After (syncRetryAfter when it sends none, capped at a minute) and
+// retries the same page up to syncMaxRateLimited times before failing the
+// sync. Vars for tests.
 var (
-	syncPageEvery  = 100 * time.Millisecond
+	syncPageEvery  = 70 * time.Millisecond
 	syncRetryAfter = 2 * time.Second
 )
 
@@ -137,7 +139,8 @@ func (s *Syncer) Run(ctx context.Context) {
 
 func (s *Syncer) syncOnce(ctx context.Context) error {
 	s.mu.Lock()
-	full := !s.status.Ready || s.now().Sub(s.lastFull) >= fullEvery
+	firstRead := !s.status.Ready
+	full := firstRead || s.now().Sub(s.lastFull) >= fullEvery
 	s.status.Syncing = true
 	s.mu.Unlock()
 
@@ -147,7 +150,14 @@ func (s *Syncer) syncOnce(ctx context.Context) error {
 			since = latest.Add(-incrementalOverlap)
 		}
 	}
-	plays, err := s.read(ctx, since)
+	// The first full read fills the store page by page, newest first, so the
+	// page can show recent plays while older ones are still being read. Later
+	// full reads keep serving the previous history until they finish.
+	var onPage func([]Play)
+	if firstRead {
+		onPage = func(page []Play) { s.store.Upsert(page) }
+	}
+	plays, err := s.read(ctx, since, onPage)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -179,15 +189,19 @@ func (s *Syncer) syncOnce(ctx context.Context) error {
 	return nil
 }
 
-func (s *Syncer) read(ctx context.Context, since time.Time) ([]Play, error) {
+// read reads every play that ended at or after since (all of them when since
+// is zero). onPage, when set, gets each page's plays as they arrive.
+func (s *Syncer) read(ctx context.Context, since time.Time, onPage func([]Play)) ([]Play, error) {
 	var plays []Play
 	cursor := ""
+	var lastStart time.Time
 	for page := range maxPages {
 		if page > 0 {
-			if err := sleepCtx(ctx, syncPageEvery); err != nil {
+			if err := sleepCtx(ctx, syncPageEvery-time.Since(lastStart)); err != nil {
 				return nil, err
 			}
 		}
+		lastStart = time.Now()
 		var (
 			entries []silo.HistoryEntry
 			next    string
@@ -210,8 +224,12 @@ func (s *Syncer) read(ctx context.Context, since time.Time) ([]Play, error) {
 		if err != nil {
 			return nil, err
 		}
+		first := len(plays)
 		for _, e := range entries {
 			plays = append(plays, PlayFrom(e))
+		}
+		if onPage != nil && len(plays) > first {
+			onPage(plays[first:])
 		}
 		if next == "" || next == cursor {
 			return plays, nil

@@ -25,9 +25,11 @@ var pageTemplate = template.Must(template.ParseFS(webFiles, "web/index.html"))
 var assetVersion = strconv.FormatInt(time.Now().Unix(), 36)
 
 // waitReadyTimeout is how long GET /data waits for the initial history sync
-// before returning a not-yet-ready response for the page to poll again. Kept
-// well under Silo's 10-second plugin route timeout so encoding still fits.
-var waitReadyTimeout = 4 * time.Second
+// before answering with the plays read so far (ready=false); the page shows
+// those and polls /status until the read finishes. A small history finishes
+// within it and is served whole. Kept well under Silo's 10-second plugin
+// route timeout so encoding still fits.
+var waitReadyTimeout = 2 * time.Second
 
 // Handler serves the Playback Reporting page and its data (http_routes.v1).
 type Handler struct {
@@ -181,6 +183,8 @@ func (h *Handler) Handle(ctx context.Context, req *pluginv1.HandleHTTPRequest) (
 		return h.data(ctx, req), nil
 	case p == "/check":
 		return h.check(ctx), nil
+	case p == "/status":
+		return h.syncStatus(), nil
 	case strings.HasPrefix(p, "/assets/"):
 		return asset(strings.TrimPrefix(p, "/assets/")), nil
 	}
@@ -265,6 +269,21 @@ func (h *Handler) data(ctx context.Context, req *pluginv1.HandleHTTPRequest) *pl
 		"Cache-Control":          "no-store",
 		"X-Content-Type-Options": "nosniff",
 	}}
+}
+
+// syncStatus reports how far the history sync got, without building report
+// data: the page polls it while the first read after a start is running.
+func (h *Handler) syncStatus() *pluginv1.HandleHTTPResponse {
+	syncer, _, problem := h.parts()
+	if problem != "" {
+		return jsonResponse(http.StatusServiceUnavailable, []byte(`{"error":`+strconv.Quote(problem)+`}`))
+	}
+	status := Status{}
+	if syncer != nil {
+		status = syncer.Status()
+	}
+	body, _ := json.Marshal(status)
+	return jsonResponse(http.StatusOK, body)
 }
 
 // handleColors saves the settings picked under Customize (POST, JSON). The

@@ -45,6 +45,12 @@
       "access": "admin"
     },
     {
+      "id": "status",
+      "method": "GET",
+      "path": "/status",
+      "access": "admin"
+    },
+    {
       "id": "save-settings",
       "method": "POST",
       "path": "/settings",

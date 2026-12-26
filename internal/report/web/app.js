@@ -276,18 +276,10 @@
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   async function load() {
-    let first = await fetchJSON("data?chunk=0");
     // On a fresh plugin start, Silo's playback history may still be reading
-    // in the background. Keep waiting until the first full read finishes (or
-    // reports an error) instead of rendering an empty page that needs a reload.
-    while (first.status && first.status.configured && !first.status.ready && !first.status.last_error) {
-      const msg = "Reading Silo's playback history…";
-      statusEl.textContent = msg;
-      const loadingMsg = $("loading") && $("loading").querySelector("p");
-      if (loadingMsg) loadingMsg.textContent = msg;
-      await sleep(500);
-      first = await fetchJSON("data?chunk=0");
-    }
+    // in the background. The plays read so far (newest first) are shown right
+    // away; waitForSync reloads once the read finishes.
+    const first = await fetchJSON("data?chunk=0");
     const rest = [];
     for (let i = 1; i < first.chunks; i++) rest.push(i);
     const chunks = [first];
@@ -308,6 +300,41 @@
     state.status = first.status;
   }
 
+  const reading = (st) => !!(st && st.configured && !st.ready && !st.last_error);
+
+  // While the first read after a plugin start runs, poll its progress (cheap:
+  // no report data), then load everything once and draw again.
+  async function waitForSync() {
+    let failures = 0;
+    while (reading(state.status)) {
+      await sleep(2000);
+      let st;
+      try {
+        st = await fetchJSON("status");
+        failures = 0;
+      } catch (err) {
+        if (++failures < 5) continue;
+        statusEl.textContent = err.message || String(err);
+        statusEl.classList.add("error");
+        return;
+      }
+      if (reading(st)) {
+        statusEl.textContent = `Reading Silo's playback history: ${num(st.plays)} plays so far. Older plays fill in when it finishes.`;
+        statusEl.classList.remove("error");
+        continue;
+      }
+      try {
+        await load();
+      } catch (err) {
+        statusEl.textContent = err.message || String(err);
+        statusEl.classList.add("error");
+        return;
+      }
+      showStatus();
+      render();
+    }
+  }
+
   function showStatus() {
     const st = state.status || {}, f = state.features;
     if (st.last_error) {
@@ -317,7 +344,7 @@
     }
     statusEl.classList.remove("error");
     const parts = [];
-    if (!st.ready) parts.push("Still reading Silo's history — reload in a moment for the full picture.");
+    if (reading(st)) parts.push("Still reading Silo's history: older plays fill in when it finishes.");
     parts.push(`${num(state.plays.length)} plays`);
     if (f.hidden) {
       const why = [f.min_seconds ? `shorter than ${num(f.min_seconds)}s` : "", f.ignore_rules ? "on the ignore list" : ""].filter(Boolean).join(" or ");
@@ -2149,6 +2176,7 @@
     render();
     $("customize").disabled = false;
     resumeDraft();
+    return waitForSync();
   }).catch((err) => {
     statusEl.textContent = err.message || String(err);
     statusEl.classList.add("error");

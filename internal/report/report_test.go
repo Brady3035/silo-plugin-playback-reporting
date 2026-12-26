@@ -683,7 +683,7 @@ func TestHandlerWaitsForInitialSyncAndDoesNotCacheUnreadySnapshot(t *testing.T) 
 	h.Configure(syncer, nil, "")
 
 	// While the initial sync is still running, /data waits up to waitReadyTimeout
-	// and then answers with ready=false so the page can keep polling.
+	// and then answers with ready=false and the plays read so far.
 	resp, _ := h.Handle(t.Context(), request("/data", "admin", map[string]any{"chunk": "0"}))
 	var first chunk
 	if err := json.Unmarshal(gunzip(t, resp.GetBody()), &first); err != nil {
