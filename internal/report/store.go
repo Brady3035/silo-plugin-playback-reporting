@@ -122,10 +122,15 @@ type Store struct {
 	// generation advances on every change, so cached snapshots can tell
 	// they are stale.
 	generation uint64
+	// seq numbers sessions in the order the store first got them, so a page
+	// loading while the first read runs can ask for only the plays added
+	// since (Since). lastSeq is the highest number given out.
+	seq     map[string]uint64
+	lastSeq uint64
 }
 
 // NewStore returns an empty store.
-func NewStore() *Store { return &Store{plays: map[string]Play{}} }
+func NewStore() *Store { return &Store{plays: map[string]Play{}, seq: map[string]uint64{}} }
 
 // Upsert adds or replaces plays and returns how many changed.
 func (s *Store) Upsert(plays []Play) int {
@@ -135,6 +140,10 @@ func (s *Store) Upsert(plays []Play) int {
 	for _, p := range plays {
 		if old, ok := s.plays[p.SessionID]; ok && old == p {
 			continue
+		}
+		if _, ok := s.seq[p.SessionID]; !ok {
+			s.lastSeq++
+			s.seq[p.SessionID] = s.lastSeq
 		}
 		s.plays[p.SessionID] = p
 		changed++
@@ -154,6 +163,15 @@ func (s *Store) Replace(plays []Play) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.plays = next
+	// Numbering carries on from lastSeq, so a number handed out before never
+	// names a different set of plays afterwards.
+	s.seq = make(map[string]uint64, len(next))
+	for _, p := range plays {
+		if _, ok := s.seq[p.SessionID]; !ok {
+			s.lastSeq++
+			s.seq[p.SessionID] = s.lastSeq
+		}
+	}
 	s.generation++
 }
 
@@ -173,12 +191,23 @@ func (s *Store) Latest() time.Time {
 // Snapshot returns every play, newest ended first, with the store's
 // generation.
 func (s *Store) Snapshot() ([]Play, uint64) {
+	plays, generation, _ := s.Since(0)
+	return plays, generation
+}
+
+// Since returns the plays the store first got after sequence number after
+// (every play for 0), newest ended first, with the store's generation and
+// its highest sequence number: pass that as after to get only what came
+// later.
+func (s *Store) Since(after uint64) (plays []Play, generation, last uint64) {
 	s.mu.RLock()
 	out := make([]Play, 0, len(s.plays))
-	for _, p := range s.plays {
-		out = append(out, p)
+	for id, p := range s.plays {
+		if after == 0 || s.seq[id] > after {
+			out = append(out, p)
+		}
 	}
-	generation := s.generation
+	generation, last = s.generation, s.lastSeq
 	s.mu.RUnlock()
 	sort.Slice(out, func(i, j int) bool {
 		if !out[i].Ended.Equal(out[j].Ended) {
@@ -186,7 +215,7 @@ func (s *Store) Snapshot() ([]Play, uint64) {
 		}
 		return strings.Compare(out[i].SessionID, out[j].SessionID) > 0
 	})
-	return out, generation
+	return out, generation, last
 }
 
 // Generation advances on every change to the store, so callers can check

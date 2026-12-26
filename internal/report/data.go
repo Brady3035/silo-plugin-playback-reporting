@@ -59,7 +59,10 @@ func (r playRow) MarshalJSON() ([]byte, error) {
 
 // chunk is one /data response.
 type chunk struct {
-	Snapshot    string    `json:"snapshot"`
+	Snapshot string `json:"snapshot"`
+	// Seq is the store's highest play number when the data was read: the
+	// page passes it as since= to get only plays read after it.
+	Seq         uint64    `json:"seq"`
 	Index       int       `json:"chunk"`
 	Count       int       `json:"chunks"`
 	GeneratedAt time.Time `json:"generated_at"`
@@ -111,9 +114,9 @@ func (in *interner) add(list *[]string, value string) int {
 var maxChunkBytes = 3 << 20
 
 // encodeChunks splits plays into gzipped /data responses. clients may be nil.
-func encodeChunks(id string, plays []Play, status Status, feat features, clients *Tracker, now time.Time) ([][]byte, error) {
+func encodeChunks(id string, seq uint64, plays []Play, status Status, feat features, clients *Tracker, now time.Time) ([][]byte, error) {
 	for per := playsPerChunk; ; per /= 2 {
-		out, err := encodeChunksOf(per, id, plays, status, feat, clients, now)
+		out, err := encodeChunksOf(per, id, seq, plays, status, feat, clients, now)
 		if err != nil {
 			return nil, err
 		}
@@ -127,12 +130,12 @@ func encodeChunks(id string, plays []Play, status Status, feat features, clients
 	}
 }
 
-func encodeChunksOf(playsPerChunk int, id string, plays []Play, status Status, feat features, clients *Tracker, now time.Time) ([][]byte, error) {
+func encodeChunksOf(playsPerChunk int, id string, seq uint64, plays []Play, status Status, feat features, clients *Tracker, now time.Time) ([][]byte, error) {
 	n := max(1, int(math.Ceil(float64(len(plays))/float64(playsPerChunk))))
 	out := make([][]byte, 0, n)
 	for i := range n {
 		part := plays[min(i*playsPerChunk, len(plays)):min((i+1)*playsPerChunk, len(plays))]
-		c := chunk{Snapshot: id, Index: i, Count: n, GeneratedAt: now, Status: status, Features: feat,
+		c := chunk{Snapshot: id, Seq: seq, Index: i, Count: n, GeneratedAt: now, Status: status, Features: feat,
 			Columns: rowColumns, Plays: make([]playRow, 0, len(part))}
 		users := map[string]int{}
 		titles := map[[2]string]int{}
@@ -264,8 +267,42 @@ func (s *snapshots) current(store *Store, status Status, feat features, clients 
 	}
 	s.mu.Unlock()
 
-	plays, generation := store.Snapshot()
+	plays, generation, seq := store.Since(0)
 	id := fmt.Sprintf("%d-%d", generation, now.UnixNano())
+	chunks, err := s.encode(id, seq, plays, status, feat, clients, opts, now)
+	if err != nil {
+		return nil, err
+	}
+	snap := &snapshot{id: id, generation: generation, clientsKey: clientsKey, created: now, chunks: chunks}
+	s.keep(snap, cacheable)
+	return snap, nil
+}
+
+// since returns the plays the store got after sequence number after, as a
+// snapshot of their own (a large one can take more than one chunk). The
+// page asks for these while the first read after a plugin start runs.
+//
+// statusOf is read after the plays: the syncer swaps in a finished read and
+// marks itself ready in one step, so a delta read after that swap always
+// says ready, and the page reloads everything rather than appending it.
+func (s *snapshots) since(store *Store, after uint64, statusOf func() Status, feat features, clients *Tracker, opts *Options, now time.Time) (*snapshot, error) {
+	s.mu.Lock()
+	s.expireLocked(now)
+	s.mu.Unlock()
+	plays, generation, seq := store.Since(after)
+	status := statusOf()
+	id := fmt.Sprintf("%d-%d-since-%d", generation, now.UnixNano(), after)
+	chunks, err := s.encode(id, seq, plays, status, feat, clients, opts, now)
+	if err != nil {
+		return nil, err
+	}
+	snap := &snapshot{id: id, generation: generation, created: now, chunks: chunks}
+	s.keep(snap, false)
+	return snap, nil
+}
+
+// encode applies the report settings to plays and encodes them as chunks.
+func (s *snapshots) encode(id string, seq uint64, plays []Play, status Status, feat features, clients *Tracker, opts *Options, now time.Time) ([][]byte, error) {
 	plays, feat.Hidden = opts.apply(plays)
 	if opts != nil {
 		feat.MinSeconds, feat.IgnoreRules = opts.MinSeconds, len(opts.Ignore)
@@ -273,17 +310,18 @@ func (s *snapshots) current(store *Store, status Status, feat features, clients 
 	if clients != nil {
 		feat.MissingFormats = clients.HasMissingFormats(plays)
 	}
-	chunks, err := encodeChunks(id, plays, status, feat, clients, now)
-	if err != nil {
-		return nil, err
-	}
-	snap := &snapshot{id: id, generation: generation, clientsKey: clientsKey, created: now, chunks: chunks}
+	return encodeChunks(id, seq, plays, status, feat, clients, now)
+}
+
+// keep stores snap for the page's later chunk requests, as the latest
+// cacheable one when cacheable, dropping the oldest past keptSnapshots.
+func (s *snapshots) keep(snap *snapshot, cacheable bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.byID == nil {
 		s.byID = map[string]*snapshot{}
 	}
-	s.byID[id] = snap
+	s.byID[snap.id] = snap
 	if cacheable {
 		s.latest = snap
 	}
@@ -296,7 +334,6 @@ func (s *snapshots) current(store *Store, status Status, feat features, clients 
 		}
 		delete(s.byID, oldest.id)
 	}
-	return snap, nil
 }
 
 func (s *snapshots) get(id string, now time.Time) *snapshot {

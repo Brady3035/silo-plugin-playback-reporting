@@ -275,26 +275,35 @@
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  async function load() {
-    // On a fresh plugin start, Silo's playback history may still be reading
-    // in the background. The plays read so far (newest first) are shown right
-    // away; waitForSync reloads once the read finishes.
-    const first = await fetchJSON("data?chunk=0");
+  // fetchSnapshot reads every chunk of one /data snapshot, starting from url
+  // (its chunk 0), and returns the first chunk and the decoded plays.
+  async function fetchSnapshot(url, progress) {
+    const first = await fetchJSON(url);
     const rest = [];
     for (let i = 1; i < first.chunks; i++) rest.push(i);
     const chunks = [first];
+    // Fetch the rest a few at a time, all from the same snapshot.
+    while (rest.length) {
+      if (progress) progress(chunks.length, first.chunks);
+      const batch = rest.splice(0, 3).map((i) => fetchJSON(`data?snapshot=${encodeURIComponent(first.snapshot)}&chunk=${i}`));
+      chunks.push(...(await Promise.all(batch)));
+    }
+    return { first, plays: chunks.flatMap(decode) };
+  }
+
+  async function load() {
+    // On a fresh plugin start, Silo's playback history may still be reading
+    // in the background, newest plays first. The plays read so far are shown
+    // right away; waitForSync adds older ones as they are read.
     const setLoading = (msg) => {
       statusEl.textContent = msg;
       const loadingMsg = $("loading") && $("loading").querySelector("p");
       if (loadingMsg) loadingMsg.textContent = msg;
     };
-    // Fetch the rest a few at a time, all from the same snapshot.
-    while (rest.length) {
-      if (first.chunks > 1) setLoading(`Loading playback history (${num(chunks.length)} of ${num(first.chunks)} chunks)…`);
-      const batch = rest.splice(0, 3).map((i) => fetchJSON(`data?snapshot=${encodeURIComponent(first.snapshot)}&chunk=${i}`));
-      chunks.push(...(await Promise.all(batch)));
-    }
-    state.allPlays = chunks.flatMap(decode).sort((a, b) => b.ended - a.ended);
+    const { first, plays } = await fetchSnapshot("data?chunk=0",
+      (n, of) => setLoading(`Loading playback history (${num(n)} of ${num(of)} chunks)…`));
+    state.allPlays = plays.sort((a, b) => b.ended - a.ended);
+    state.seq = first.seq || 0;
     setAudiobooks(state.colors.show_audiobooks);
     state.features = first.features || { clients: false };
     state.status = first.status;
@@ -302,36 +311,59 @@
 
   const reading = (st) => !!(st && st.configured && !st.ready && !st.last_error);
 
-  // While the first read after a plugin start runs, poll its progress (cheap:
-  // no report data), then load everything once and draw again.
+  // A redraw while someone types in a field, has a list open or a dialog up
+  // would throw away what they were doing; it waits until they leave it.
+  let redrawPending = false;
+  function busy() {
+    const a = document.activeElement;
+    const editing = a && main.contains(a) && (a.tagName === "SELECT" || a.tagName === "TEXTAREA" ||
+      (a.tagName === "INPUT" && !/^(checkbox|radio|button|submit)$/.test(a.type)));
+    return editing || !!document.querySelector("dialog[open]");
+  }
+  function redraw() {
+    if (busy()) { redrawPending = true; return; }
+    redrawPending = false;
+    render();
+  }
+  main.addEventListener("focusout", () => setTimeout(() => { if (redrawPending) redraw(); }, 0));
+
+  function failLoading(err) {
+    statusEl.textContent = err.message || String(err);
+    statusEl.classList.add("error");
+  }
+
+  // While the first read after a plugin start runs, ask every two seconds for
+  // the plays read since the last ask (older ones, as the read goes back in
+  // time) and add them, so every report can be used on what has arrived so
+  // far. When the read finishes, load everything once more and draw again.
   async function waitForSync() {
     let failures = 0;
     while (reading(state.status)) {
       await sleep(2000);
-      let st;
+      let delta;
       try {
-        st = await fetchJSON("status");
+        delta = await fetchSnapshot(`data?since=${state.seq}&chunk=0`);
         failures = 0;
       } catch (err) {
         if (++failures < 5) continue;
-        statusEl.textContent = err.message || String(err);
-        statusEl.classList.add("error");
+        return failLoading(err);
+      }
+      if (!reading(delta.first.status)) {
+        try { await load(); } catch (err) { return failLoading(err); }
+        showStatus();
+        redraw();
         return;
       }
-      if (reading(st)) {
-        statusEl.textContent = `Reading Silo's playback history: ${num(st.plays)} plays so far. Older plays fill in when it finishes.`;
-        statusEl.classList.remove("error");
-        continue;
-      }
-      try {
-        await load();
-      } catch (err) {
-        statusEl.textContent = err.message || String(err);
-        statusEl.classList.add("error");
-        return;
+      state.status = delta.first.status;
+      state.seq = delta.first.seq || state.seq;
+      if (delta.plays.length) {
+        state.allPlays = state.allPlays.concat(delta.plays).sort((a, b) => b.ended - a.ended);
+        setAudiobooks(showAudiobooks);
+        redraw();
+      } else if (redrawPending) {
+        redraw();
       }
       showStatus();
-      render();
     }
   }
 
@@ -344,7 +376,12 @@
     }
     statusEl.classList.remove("error");
     const parts = [];
-    if (reading(st)) parts.push("Still reading Silo's history: older plays fill in when it finishes.");
+    if (reading(st)) {
+      const all = state.allPlays || [];
+      parts.push(all.length
+        ? `Still reading Silo's history, newest first: loaded back to ${dateFmt.format(all[all.length - 1].ended)} so far`
+        : "Still reading Silo's history");
+    }
     parts.push(`${num(state.plays.length)} plays`);
     if (f.hidden) {
       const why = [f.min_seconds ? `shorter than ${num(f.min_seconds)}s` : "", f.ignore_rules ? "on the ignore list" : ""].filter(Boolean).join(" or ");

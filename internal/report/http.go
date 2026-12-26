@@ -239,6 +239,25 @@ func (h *Handler) data(ctx context.Context, req *pluginv1.HandleHTTPRequest) *pl
 		if snap = h.snaps.get(id, h.clock()); snap == nil {
 			return jsonResponse(http.StatusGone, []byte(`{"error":"This data snapshot expired. Reload the page."}`))
 		}
+	} else if since := stringOf(q["since"]); since != "" {
+		// Only the plays read after since, while the first read runs.
+		after, err := strconv.ParseUint(since, 10, 64)
+		if err != nil {
+			return jsonResponse(http.StatusBadRequest, []byte(`{"error":"since must be a play number."}`))
+		}
+		statusOf := func() Status {
+			if syncer == nil {
+				return Status{}
+			}
+			return syncer.Status()
+		}
+		feat := features{Clients: tracker != nil, ClientsError: tracker.LastError()}
+		h.mu.RLock()
+		opts := h.options
+		h.mu.RUnlock()
+		if snap, err = h.snaps.since(h.Store, after, statusOf, feat, tracker, opts, h.clock()); err != nil {
+			return jsonResponse(http.StatusInternalServerError, []byte(`{"error":"Could not build the report data."}`))
+		}
 	} else {
 		if syncer != nil {
 			syncer.WaitReady(ctx, waitReadyTimeout)

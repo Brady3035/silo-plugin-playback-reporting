@@ -130,3 +130,79 @@ func TestStatusRouteReportsSyncProgress(t *testing.T) {
 		t.Fatalf("unconfigured status: %d", resp.GetStatusCode())
 	}
 }
+
+func TestStoreSinceReturnsOnlyPlaysAddedLater(t *testing.T) {
+	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	play := func(id string, h int) Play {
+		return PlayFrom(entry(id, base.Add(time.Duration(h)*time.Hour), 60, ptr(60.0)))
+	}
+	store := NewStore()
+	store.Upsert([]Play{play("new", 5), play("newer", 6)})
+	_, _, seq := store.Since(0)
+
+	// Older plays arrive, and a held play is finalized again: only the new
+	// sessions are "since", newest first.
+	again := play("new", 5)
+	again.Watched = 30
+	store.Upsert([]Play{play("old", 2), play("older", 1), again})
+	got, _, last := store.Since(seq)
+	if len(got) != 2 || got[0].SessionID != "old" || got[1].SessionID != "older" || last != seq+2 {
+		t.Fatalf("since %d: %v, last %d", seq, ids(got), last)
+	}
+	if rest, _, _ := store.Since(last); len(rest) != 0 {
+		t.Fatalf("since the last number: %v", ids(rest))
+	}
+
+	// A full replace renumbers past every number handed out before, so an old
+	// number now asks for the whole history (the page reloads on ready).
+	store.Replace([]Play{play("old", 2), play("new", 5)})
+	if all, _, l := store.Since(last); len(all) != 2 || l <= last {
+		t.Fatalf("after replace, since %d: %v (last %d)", last, ids(all), l)
+	}
+}
+
+func ids(plays []Play) []string {
+	out := make([]string, len(plays))
+	for i, p := range plays {
+		out[i] = p.SessionID
+	}
+	return out
+}
+
+func TestDataSinceServesPlaysReadAfterTheFirstSnapshot(t *testing.T) {
+	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	store := NewStore()
+	store.Upsert([]Play{PlayFrom(entry("a", base, 60, ptr(60.0)))})
+	s := NewSyncer(&fakeHistory{}, store, quiet)
+	h := &Handler{Store: store, now: func() time.Time { return base }}
+	h.Configure(s, nil, "")
+
+	read := func(q map[string]any) chunk {
+		t.Helper()
+		resp, _ := h.Handle(t.Context(), request("/data", "admin", q))
+		if resp.GetStatusCode() != 200 {
+			t.Fatalf("/data %v: %d %s", q, resp.GetStatusCode(), resp.GetBody())
+		}
+		var c chunk
+		if err := json.Unmarshal(gunzip(t, resp.GetBody()), &c); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	first := read(map[string]any{"chunk": "0", "since": "0"})
+	if len(first.Plays) != 1 || first.Seq != 1 || first.Status.Ready {
+		t.Fatalf("first: %d plays, seq %d, status %+v", len(first.Plays), first.Seq, first.Status)
+	}
+	store.Upsert([]Play{PlayFrom(entry("b", base.Add(-time.Hour), 60, ptr(60.0))), PlayFrom(entry("c", base.Add(-2*time.Hour), 60, ptr(60.0)))})
+	delta := read(map[string]any{"chunk": "0", "since": fmt.Sprint(first.Seq)})
+	if len(delta.Plays) != 2 || delta.Seq != 3 || delta.Count != 1 {
+		t.Fatalf("delta: %d plays, seq %d, %d chunks", len(delta.Plays), delta.Seq, delta.Count)
+	}
+	// Its chunks can be read again by snapshot, like any other.
+	if again := read(map[string]any{"chunk": "0", "snapshot": delta.Snapshot}); len(again.Plays) != 2 {
+		t.Fatalf("delta by snapshot: %d plays", len(again.Plays))
+	}
+	if resp, _ := h.Handle(t.Context(), request("/data", "admin", map[string]any{"chunk": "0", "since": "x"})); resp.GetStatusCode() != 400 {
+		t.Fatalf("bad since: %d", resp.GetStatusCode())
+	}
+}

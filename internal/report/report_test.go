@@ -167,7 +167,7 @@ func TestEncodeChunksSplitsAndIndexes(t *testing.T) {
 	plays[0].Series, plays[0].Season, plays[0].Episode, plays[0].Type = "Show", 2, 4, "episode"
 	tracker := &Tracker{sessions: map[string]ClientInfo{"0": {Client: "Silo for iOS", Location: "remote", Method: "transcode"}}}
 
-	chunks, err := encodeChunks("snap", plays, Status{Ready: true}, features{Clients: true}, tracker, base)
+	chunks, err := encodeChunks("snap", 0, plays, Status{Ready: true}, features{Clients: true}, tracker, base)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +220,7 @@ func TestEncodeChunksFallsBackToHistoryClientAndAddsFormat(t *testing.T) {
 	tracker := &Tracker{sessions: map[string]ClientInfo{"tracked": {Client: "Silo for iOS", Location: "remote"}},
 		files: map[string]FileFormat{"77": {Resolution: "2160p", Video: "hevc", Audio: "truehd", Channels: 8}}}
 
-	chunks, err := encodeChunks("snap", plays, Status{Ready: true}, features{Clients: true}, tracker, base)
+	chunks, err := encodeChunks("snap", 0, plays, Status{Ready: true}, features{Clients: true}, tracker, base)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -620,12 +620,12 @@ func TestEncodeChunksSplitsWhenCompressedChunksAreTooBig(t *testing.T) {
 		p.Title = fmt.Sprintf("Title %x %d", i*7919, i)
 		plays[i] = p
 	}
-	whole, err := encodeChunks("s", plays, Status{}, features{}, nil, base)
+	whole, err := encodeChunks("s", 0, plays, Status{}, features{}, nil, base)
 	if err != nil || len(whole) != 1 {
 		t.Fatalf("one chunk expected: %d %v", len(whole), err)
 	}
 	maxChunkBytes = len(whole[0]) / 3
-	split, err := encodeChunks("s", plays, Status{}, features{}, nil, base)
+	split, err := encodeChunks("s", 0, plays, Status{}, features{}, nil, base)
 	if err != nil {
 		t.Fatal(err)
 	}
