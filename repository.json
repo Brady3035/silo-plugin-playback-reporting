@@ -3,7 +3,7 @@
     {
       "manifest": {
         "plugin_id": "community.playback-reporting",
-        "version": "2.0.0",
+        "version": "2.1.0",
         "silo_api_version": "v1",
         "supported_platforms": [
           {
@@ -135,6 +135,12 @@
             "access": "admin"
           },
           {
+            "id": "status",
+            "method": "GET",
+            "path": "/status",
+            "access": "admin"
+          },
+          {
             "id": "save-settings",
             "method": "POST",
             "path": "/settings",
@@ -172,19 +178,19 @@
         }
       },
       "repo_url": "https://github.com/Brady3035/silo-plugin-playback-reporting",
-      "checksums_url": "https://github.com/Brady3035/silo-plugin-playback-reporting/releases/download/v2.0.0/checksums.txt",
+      "checksums_url": "https://github.com/Brady3035/silo-plugin-playback-reporting/releases/download/v2.1.0/checksums.txt",
       "binaries": {
         "darwin/arm64": {
-          "url": "https://github.com/Brady3035/silo-plugin-playback-reporting/releases/download/v2.0.0/plugin-darwin-arm64",
-          "checksum": "06f8a024c7acbbe9307da04ed3275466660f0dfbd9168dd987bbe22bbd697ead"
+          "url": "https://github.com/Brady3035/silo-plugin-playback-reporting/releases/download/v2.1.0/plugin-darwin-arm64",
+          "checksum": "5bef82f4cb941e6166b1a19b93017b84a68c287bde620da702b40bea70c8705c"
         },
         "linux/amd64": {
-          "url": "https://github.com/Brady3035/silo-plugin-playback-reporting/releases/download/v2.0.0/plugin-linux-amd64",
-          "checksum": "cc232c6504b06061cd1ffb89b4d8586aa7003ce5a7d0ae97b1790d64c55bd78c"
+          "url": "https://github.com/Brady3035/silo-plugin-playback-reporting/releases/download/v2.1.0/plugin-linux-amd64",
+          "checksum": "cc8c2f17f421c385642d2f5e17075c8624c29c5e0247711fdd58988da2deab37"
         },
         "linux/arm64": {
-          "url": "https://github.com/Brady3035/silo-plugin-playback-reporting/releases/download/v2.0.0/plugin-linux-arm64",
-          "checksum": "dc2a1059f73b60745b7f93e006347cf238f7f1c6b4f99695d8a357a0480934d5"
+          "url": "https://github.com/Brady3035/silo-plugin-playback-reporting/releases/download/v2.1.0/plugin-linux-arm64",
+          "checksum": "7c4f7c303835b66ae522de184d805c11fd17e7041e9d045207ab76b054c145ee"
         }
       }
     }
