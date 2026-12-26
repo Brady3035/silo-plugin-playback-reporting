@@ -3,7 +3,7 @@
     {
       "manifest": {
         "plugin_id": "community.playback-reporting",
-        "version": "2.1.0",
+        "version": "2.2.0",
         "silo_api_version": "v1",
         "supported_platforms": [
           {
@@ -178,19 +178,19 @@
         }
       },
       "repo_url": "https://github.com/Brady3035/silo-plugin-playback-reporting",
-      "checksums_url": "https://github.com/Brady3035/silo-plugin-playback-reporting/releases/download/v2.1.0/checksums.txt",
+      "checksums_url": "https://github.com/Brady3035/silo-plugin-playback-reporting/releases/download/v2.2.0/checksums.txt",
       "binaries": {
         "darwin/arm64": {
-          "url": "https://github.com/Brady3035/silo-plugin-playback-reporting/releases/download/v2.1.0/plugin-darwin-arm64",
-          "checksum": "5bef82f4cb941e6166b1a19b93017b84a68c287bde620da702b40bea70c8705c"
+          "url": "https://github.com/Brady3035/silo-plugin-playback-reporting/releases/download/v2.2.0/plugin-darwin-arm64",
+          "checksum": "67ebab7086222d2097da2ab325b0f0aebce7c39eb69570ce8b0867c49ec3bac7"
         },
         "linux/amd64": {
-          "url": "https://github.com/Brady3035/silo-plugin-playback-reporting/releases/download/v2.1.0/plugin-linux-amd64",
-          "checksum": "cc8c2f17f421c385642d2f5e17075c8624c29c5e0247711fdd58988da2deab37"
+          "url": "https://github.com/Brady3035/silo-plugin-playback-reporting/releases/download/v2.2.0/plugin-linux-amd64",
+          "checksum": "c9830e9215bffc7f4bf9a04f29820630214156b3dfaec17376a0923a0a671bbb"
         },
         "linux/arm64": {
-          "url": "https://github.com/Brady3035/silo-plugin-playback-reporting/releases/download/v2.1.0/plugin-linux-arm64",
-          "checksum": "7c4f7c303835b66ae522de184d805c11fd17e7041e9d045207ab76b054c145ee"
+          "url": "https://github.com/Brady3035/silo-plugin-playback-reporting/releases/download/v2.2.0/plugin-linux-arm64",
+          "checksum": "5f698a9b9705e35181891b98f5a464a418701f791d873f789447577c63374f9b"
         }
       }
     }
